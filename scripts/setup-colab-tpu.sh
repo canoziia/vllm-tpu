@@ -14,12 +14,12 @@ DOWNLOAD_MODELS="${DOWNLOAD_MODELS:-1}"
 # Read pinned upstream refs from manifests
 # shellcheck source=/dev/null
 source "${REPO_ROOT}/manifests/vllm.env"
-VLLM_UPSTREAM_URL="${UPSTREAM_REPO}"
-VLLM_UPSTREAM_SHA="${UPSTREAM_COMMIT}"
+VLLM_UPSTREAM_URL="${SOURCE_REPO}"
+VLLM_UPSTREAM_SHA="${SOURCE_COMMIT}"
 # shellcheck source=/dev/null
 source "${REPO_ROOT}/manifests/vllm-torchtpu.env"
-TORCHTPU_UPSTREAM_URL="${UPSTREAM_REPO}"
-TORCHTPU_UPSTREAM_SHA="${UPSTREAM_COMMIT}"
+TORCHTPU_UPSTREAM_URL="${TORCHTPU_SOURCE_REPO}"
+TORCHTPU_UPSTREAM_SHA="${TORCHTPU_SOURCE_COMMIT}"
 
 echo "=== [1/5] Inspecting TPU v6e-1 environment ==="
 python3 --version
