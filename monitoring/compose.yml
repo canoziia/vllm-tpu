@@ -1,0 +1,51 @@
+# Standalone Prometheus + Grafana for vLLM on Google TPU v6e-1.
+# Scrapes vLLM HTTP /metrics (including speculative decoding acceptance rate,
+# prefix cache hit rate, Raiden Host-RAM KV offload hits, TTFT/ITL histograms)
+# and optional TPU host metrics.
+#
+# Quick start:
+#   cp .env.example .env && $EDITOR .env
+#   docker compose up -d   # or: podman compose up -d
+services:
+  prometheus:
+    image: docker.io/prom/prometheus:v3.5.0
+    container_name: vllm-tpu-prometheus
+    restart: unless-stopped
+    network_mode: host
+    entrypoint: ["/bin/sh", "/etc/prometheus/entrypoint.sh"]
+    environment:
+      VLLM_METRICS_TARGETS: ${VLLM_METRICS_TARGETS:?set VLLM_METRICS_TARGETS}
+      TPU_METRICS_TARGETS: ${TPU_METRICS_TARGETS:-}
+      VLLM_SERVER_NAMES: ${VLLM_SERVER_NAMES:-}
+      VLLM_METRICS_BEARER_TOKEN_FILE: /run/secrets/vllm_metrics_token
+      PROM_MONITOR_NAME: ${PROM_MONITOR_NAME:-vllm-tpu}
+      PROM_LISTEN: ${PROM_LISTEN:-127.0.0.1}
+      PROM_PORT: ${PROM_PORT:-19090}
+      PROM_RETENTION: ${PROM_RETENTION:-90d}
+      PROM_RETENTION_SIZE: ${PROM_RETENTION_SIZE:-20GB}
+      PROM_SCRAPE_INTERVAL: ${PROM_SCRAPE_INTERVAL:-5s}
+    volumes:
+      - ./prometheus/entrypoint.sh:/etc/prometheus/entrypoint.sh:ro
+      - ${VLLM_METRICS_TOKEN_FILE:-/dev/null}:/run/secrets/vllm_metrics_token:ro
+      - ${MONITORING_DATA_DIR:-/tmp/vllm-tpu-monitoring}/prometheus:/prometheus
+
+  grafana:
+    image: docker.io/grafana/grafana:12.1.1
+    container_name: vllm-tpu-grafana
+    restart: unless-stopped
+    network_mode: host
+    depends_on: [prometheus]
+    environment:
+      GF_SERVER_HTTP_ADDR: ${GRAFANA_LISTEN:-127.0.0.1}
+      GF_SERVER_HTTP_PORT: ${GRAFANA_PORT:-13000}
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/vllm/vllm-throughput.json
+      PROM_PORT: ${PROM_PORT:-19090}
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards/vllm:ro
+      - ${MONITORING_DATA_DIR:-/tmp/vllm-tpu-monitoring}/grafana:/var/lib/grafana

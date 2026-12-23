@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Launch Muse Glimmer 1.5 30B W4A8 (INT4/INT8) on Google TPU v6e-1 with:
+#   - Fractional Q4 W4A8 Pallas TPU kernels
+#   - Mixed-precision KV cache: 13 Global INT8 + 39 SWA BF16 (int8_swa_bf16)
+#   - DFlash2 + runtime Tree-DFlash2 / dynamic spec_k toggle via vllm_xargs
+#   - Native TPU Raiden Host-RAM KV Offload (LMCache-equivalent L1/L2 prefix caching)
+set -euo pipefail
+
+MODEL_PATH="${MODEL_PATH:-/content/models/Muse-Glimmer-1.5-30B-INT4}"
+DRAFT_MODEL_PATH="${DRAFT_MODEL_PATH:-/content/models/Muse-Glimmer-1.5-30B-INT4-assistant}"
+HOST="${VLLM_HOST:-0.0.0.0}"
+PORT="${VLLM_PORT:-8000}"
+API_KEY="${VLLM_API_KEY:-tpu-local-key}"
+
+KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-int8_swa_bf16}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-131072}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
+MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
+GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.92}"
+ENABLE_DFLASH2="${ENABLE_DFLASH2:-1}"
+NUM_SPEC_TOKENS="${NUM_SPEC_TOKENS:-15}"
+ENABLE_RAIDEN_OFFLOAD="${ENABLE_RAIDEN_OFFLOAD:-1}"
+OFFLOAD_CPU_BYTES="${OFFLOAD_CPU_BYTES:-17179869184}" # 16 GiB Host RAM KV cache
+LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY:-0}"
+
+# NHD achieves exact 2.0x INT8 KV compression for num_kv_heads=2, head_dim=128
+# (kv_packing=4 -> ceil(4/4)=1 vs bf16 kv_packing=2 -> ceil(4/2)=2) and works
+# natively with tp=1 DFlash2 drafter + kv_update_only RPA v3 kernels.
+export VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-NHD}"
+export VLLM_TPU_TREE_DFLASH2="${VLLM_TPU_TREE_DFLASH2:-0}"
+export VLLM_TPU_TREE_DFLASH2_SIZE="${VLLM_TPU_TREE_DFLASH2_SIZE:-32}"
+export VLLM_TPU_INT8_KV_K_SCALE="${VLLM_TPU_INT8_KV_K_SCALE:-0.0625}"
+export VLLM_TPU_INT8_KV_V_SCALE="${VLLM_TPU_INT8_KV_V_SCALE:-0.0625}"
+
+ARGS=(
+  vllm serve "${MODEL_PATH}"
+  --served-model-name "meta-models/Muse-Glimmer-1.5-30B-INT4"
+  --host "${HOST}"
+  --port "${PORT}"
+  --api-key "${API_KEY}"
+  --dtype bfloat16
+  --tensor-parallel-size 1
+  --kv-cache-dtype "${KV_CACHE_DTYPE}"
+  --max-model-len "${MAX_MODEL_LEN}"
+  --max-num-seqs "${MAX_NUM_SEQS}"
+  --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS}"
+  --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION}"
+  --enable-prefix-caching
+  --enable-auto-tool-choice
+  --tool-call-parser muse_glimmer
+  --reasoning-parser muse_glimmer
+)
+
+if [[ "${LANGUAGE_MODEL_ONLY}" == "1" ]]; then
+  ARGS+=(--language-model-only)
+fi
+
+if [[ "${ENABLE_DFLASH2}" == "1" ]]; then
+  SPEC_JSON="{\"method\":\"dflash\",\"model\":\"${DRAFT_MODEL_PATH}\",\"num_speculative_tokens\":${NUM_SPEC_TOKENS},\"draft_sample_method\":\"greedy\"}"
+  ARGS+=(--speculative-config "${SPEC_JSON}")
+fi
+
+if [[ "${ENABLE_RAIDEN_OFFLOAD}" == "1" ]]; then
+  KV_TRANSFER_JSON="{\"kv_connector\":\"TPURaidenOffloadingConnector\",\"kv_connector_module_path\":\"vllm_torchtpu.offload.raiden_connector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"cpu_bytes_to_use\":${OFFLOAD_CPU_BYTES}}}"
+  ARGS+=(--kv-transfer-config "${KV_TRANSFER_JSON}")
+fi
+
+echo "Launching vLLM TPU v6e-1:"
+printf '  %q\n' "${ARGS[@]}"
+exec "${ARGS[@]}"
