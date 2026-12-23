@@ -124,11 +124,25 @@ def analyze_xplane_dir(trace_dir: str, num_steps: int, tokens_per_step: int) -> 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("trace_dir", help="Directory containing XProf *.xplane.pb traces")
+    parser.add_argument(
+        "trace_dir",
+        nargs="?",
+        default=None,
+        help="Directory containing XProf *.xplane.pb traces",
+    )
+    parser.add_argument(
+        "--trace-dir",
+        dest="trace_dir_opt",
+        default=None,
+        help="Directory containing XProf *.xplane.pb traces (optional flag alias)",
+    )
     parser.add_argument("--steps", type=int, default=1)
     parser.add_argument("--tokens-per-step", type=int, default=1)
     args = parser.parse_args()
-    analyze_xplane_dir(args.trace_dir, args.steps, args.tokens_per_step)
+    trace_dir = args.trace_dir_opt or args.trace_dir
+    if not trace_dir:
+        parser.error("Provide trace_dir as a positional argument or --trace-dir.")
+    analyze_xplane_dir(trace_dir, args.steps, args.tokens_per_step)
 
 
 if __name__ == "__main__":

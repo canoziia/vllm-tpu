@@ -250,6 +250,17 @@ def main():
     args = parser.parse_args()
 
     print(f"JAX devices: {jax.devices()}")
+    # Verify hardware nibble ordering of bitcast_convert_type(uint8 -> int4):
+    # HF fractional_q4 packs low nibble = even col, high nibble = odd col.
+    # For byte 0x71 ^ 0x88 = 0xF9: low nibble 0x9 (-7), high nibble 0xF (-1);
+    # equivalently raw uint8 0x71 -> low nibble 1, high nibble 7.
+    probe = jax.lax.bitcast_convert_type(jnp.array([0x71], dtype=jnp.uint8), jnp.int4)
+    probe_vals = [int(x) for x in probe.reshape(-1)]
+    print(f"TPU bitcast_convert_type(0x71 -> int4) = {probe_vals} (expect [1, 7] for low-nibble-first)")
+    if probe_vals != [1, 7]:
+        raise RuntimeError(
+            f"Unexpected int4 bitcast nibble order {probe_vals}; swap nibbles in _repack_uint4_to_signed_int4_u8!"
+        )
     ms = [int(x) for x in args.ms.split(",")]
     modes = ["w4a8", "w4a16"] if args.mode == "both" else [args.mode]
 
