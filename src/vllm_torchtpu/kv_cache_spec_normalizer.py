@@ -266,12 +266,18 @@ def _unpinned_attention_spec(
     attention_backend: type[PallasAttentionBackend],
     block_size: int,
 ) -> KVCacheLayerEntry:
+    layer_dtype = (
+        module.kv_cache_torch_dtype
+        if getattr(module, "kv_cache_torch_dtype", None) is not None
+        and module.kv_cache_torch_dtype != torch.uint8
+        else kv_cache_dtype
+    )
     if module.sliding_window is not None:
         entry = make_sliding_window_entry(
             block_size=block_size,
             num_kv_heads=module.num_kv_heads,
             head_size=module.head_size,
-            dtype=kv_cache_dtype,
+            dtype=layer_dtype,
             sliding_window=module.sliding_window,
         )
     else:
@@ -279,7 +285,7 @@ def _unpinned_attention_spec(
             block_size=block_size,
             num_kv_heads=module.num_kv_heads,
             head_size=module.head_size,
-            dtype=kv_cache_dtype,
+            dtype=layer_dtype,
         )
     spec = unwrap_layer_spec(entry)
     assert isinstance(spec, AttentionSpec)
@@ -425,6 +431,11 @@ def _normalize_one_spec(
         # KV normalization must not retype it -- keep the declared dtype.
         # Regular attention specs marked uint8 (vLLM's fp8-KV convention) still
         # normalize to the TPU fp8 dtype below.
+        kv_cache_dtype = spec.dtype
+    elif spec.dtype != torch.uint8:
+        # Preserve per-layer explicit KV cache dtypes (e.g. mixed-precision
+        # recipes such as int8_swa_bf16 where global layers are int8 and
+        # sliding-window layers stay bfloat16).
         kv_cache_dtype = spec.dtype
 
     if _is_deepseek_v32_indexer_spec(spec):

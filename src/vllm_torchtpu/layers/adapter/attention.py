@@ -177,10 +177,48 @@ def sparse_mla_sc_gather_ring(vllm_config: VllmConfig | None) -> bool:
 
 
 def _is_fp8_kv_cache_dtype(cache_dtype_str: str) -> bool:
-    """Whether the name's storage dtype is fp8, so K/V are quantized; this
-    covers a name a model directory registered with an fp8 storage dtype."""
+    """Whether the name's storage dtype is fp8 or int8, so K/V are quantized;
+    this covers names a model directory registered with an fp8/int8 storage dtype."""
     dtype = TPU_STR_DTYPE_TO_TORCH_DTYPE.get(cache_dtype_str.lower().strip())
-    return dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+    return dtype in (torch.float8_e4m3fn, torch.float8_e5m2, torch.int8)
+
+
+def _resolve_int8_kv_scales(
+    layer: "AttentionLayer",
+    kv_cache_quantized_dtype: torch.dtype | None,
+) -> tuple[float, float]:
+    """Return (k_scale, v_scale) for quantized KV cache.
+
+    For INT8 KV cache, vLLM's uncalibrated default of 1.0 would quantize
+    RMSNorm'd K values in [-4, 4] to only ~3 bits. Fall back to calibrated
+    per-layer JSON (VLLM_TPU_INT8_KV_SCALES_PATH) or env/default scale (1/16)
+    when the layer still holds the uncalibrated 1.0 default.
+    """
+    import json
+    import os
+
+    k_scale = float(layer._k_scale_float)
+    v_scale = float(layer._v_scale_float)
+    if kv_cache_quantized_dtype != torch.int8:
+        return k_scale, v_scale
+
+    scales_path = os.environ.get("VLLM_TPU_INT8_KV_SCALES_PATH")
+    if scales_path and os.path.isfile(scales_path):
+        cache = getattr(_resolve_int8_kv_scales, "_cache", {})
+        if scales_path not in cache:
+            with open(scales_path) as f:
+                cache[scales_path] = json.load(f)
+            _resolve_int8_kv_scales._cache = cache
+        layer_name = getattr(layer, "layer_name", "")
+        entry = cache[scales_path].get(layer_name)
+        if entry is not None:
+            return float(entry["k_scale"]), float(entry["v_scale"])
+
+    if k_scale == 1.0:
+        k_scale = float(os.environ.get("VLLM_TPU_INT8_KV_K_SCALE", "0.0625"))
+    if v_scale == 1.0:
+        v_scale = float(os.environ.get("VLLM_TPU_INT8_KV_V_SCALE", "0.0625"))
+    return k_scale, v_scale
 
 
 def _resolve_kv_cache_dtype(cache_dtype: str | torch.dtype) -> torch.dtype:
@@ -1601,8 +1639,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
         """
         q_scale = k_scale = v_scale = None
         if self.kv_cache_quantized_dtype:
-            k_scale_value = layer._k_scale_float
-            v_scale_value = layer._v_scale_float
+            k_scale_value, v_scale_value = _resolve_int8_kv_scales(
+                layer, self.kv_cache_quantized_dtype
+            )
             if k_scale_value != 0.0 and v_scale_value != 0.0:
                 k_scale = k_scale_value
                 v_scale = v_scale_value
@@ -1627,8 +1666,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
             return
         q_scale = k_scale = v_scale = None
         if self.kv_cache_quantized_dtype:
-            k_scale_value = layer._k_scale_float
-            v_scale_value = layer._v_scale_float
+            k_scale_value, v_scale_value = _resolve_int8_kv_scales(
+                layer, self.kv_cache_quantized_dtype
+            )
             if k_scale_value != 0.0 and v_scale_value != 0.0:
                 k_scale = k_scale_value
                 v_scale = v_scale_value
@@ -1900,8 +1940,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
             key = torch.nn.functional.pad(key, (0, pad_size))
             value = torch.nn.functional.pad(value, (0, pad_size))
         if self.kv_cache_quantized_dtype:
-            k_scale_value = layer._k_scale_float
-            v_scale_value = layer._v_scale_float
+            k_scale_value, v_scale_value = _resolve_int8_kv_scales(
+                layer, self.kv_cache_quantized_dtype
+            )
             if k_scale_value == 0.0 or v_scale_value == 0.0:
                 raise ValueError("k_scale_float and v_scale_float must be non-zero")
             key, quantized_value = quantize_kv(
@@ -1948,10 +1989,15 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self._validate_pcp_streaming_support(skip_kv_update)
             assert parallel_config is not None
             cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
+        k_scale_rpa = v_scale_rpa = None
+        if self.kv_cache_quantized_dtype:
+            k_scale_rpa, v_scale_rpa = _resolve_int8_kv_scales(
+                layer, self.kv_cache_quantized_dtype
+            )
         rpa_kernel = self._build_rpa_kernel(
             None,
-            layer._k_scale_float if self.kv_cache_quantized_dtype else None,
-            layer._v_scale_float if self.kv_cache_quantized_dtype else None,
+            k_scale_rpa,
+            v_scale_rpa,
             skip_kv_update=skip_kv_update,
             use_pcp_streaming=use_pcp_streaming,
             cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
