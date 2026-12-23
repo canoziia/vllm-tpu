@@ -45,6 +45,7 @@ CacheDType = Literal[
     "auto",
     "float16",
     "bfloat16",
+    "int8",
     "fp8",
     "fp8_e4m3",
     "fp8_e5m2",
@@ -69,6 +70,8 @@ CacheDType = Literal[
     # `KV_CACHE_DTYPE_RECIPES`.
     "nvfp4_swa_fp8",
     "nvfp4_4over6_swa_fp8",
+    "int8_swa_bf16",
+    "fp8_swa_bf16",
 ]
 
 # Mutable mirror of the CacheDType Literal. Custom dtypes registered by
@@ -183,6 +186,8 @@ def is_known_kv_cache_dtype(name: str) -> bool:
 KV_CACHE_DTYPE_RECIPES: dict[str, tuple[CacheDType, CacheDType]] = {
     "nvfp4_swa_fp8": ("nvfp4", "fp8"),
     "nvfp4_4over6_swa_fp8": ("nvfp4_4over6", "fp8"),
+    "int8_swa_bf16": ("int8", "bfloat16"),
+    "fp8_swa_bf16": ("fp8", "bfloat16"),
 }
 
 
