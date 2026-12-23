@@ -38,7 +38,9 @@ def _apply_gate_kernel(
 def apply_packed_gate(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     """Read the strided gate directly from the packed QKVG projection."""
     if (
-        not x.is_contiguous()
+        not HAS_TRITON
+        or not x.is_cuda
+        or not x.is_contiguous()
         or gate.stride(-1) != 1
         or x.dtype != torch.bfloat16
         or gate.dtype != x.dtype
