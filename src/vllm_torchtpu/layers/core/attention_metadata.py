@@ -112,6 +112,8 @@ class HostScheduleSnapshot:
         "mamba_prefill_ckpt_offsets",
         "mamba_prefill_ckpt_indices",
         "pcp_metadata",
+        "tree_ancestor_mask",
+        "tree_prefix_lens",
     ],
     meta_fields=[
         "use_pcp_streaming",
@@ -170,6 +172,10 @@ class AttentionMetadata:
     mamba_prefill_ckpt_indices: jax.Array | torch.Tensor | None = None
     # PCP manager only (see `runner/pcp/manager.py`); None elsewhere.
     pcp_metadata: PcpMetadata | None = None
+    # Tree-DFlash2 target verification: optional [R, T, T] boolean ancestor mask
+    # and [max_num_seqs] committed prefix lengths. None on linear/normal steps.
+    tree_ancestor_mask: jax.Array | torch.Tensor | None = None
+    tree_prefix_lens: jax.Array | torch.Tensor | None = None
     use_pcp_streaming: bool = False
 
     query_start_loc_cpu: Any = field(init=False)

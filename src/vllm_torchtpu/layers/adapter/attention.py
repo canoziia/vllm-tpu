@@ -1112,6 +1112,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self.sharded_draft_dcp_kv_heads = 0
         self.rpa_dcp_cache_kernel = None  # CACHE_ONLY pass, returns (out, lse)
         self.rpa_dcp_new_kernel = None  # NEW_TOKENS_ONLY pass, returns (out, lse)
+        self.rpa_tree_cache_kernel = None  # Tree-DFlash2 CACHE_ONLY pass (out, lse)
         # Block-major bundled kernel and pre-allocated layer index. Initialized by
         # setup_bundled() after bundle allocation and prior to torch.compile tracing.
         # During profile_run, ctx.kv_cache_bundle is None and forward falls back to
@@ -1494,6 +1495,93 @@ class PallasAttentionBackendImpl(AttentionImpl):
             kv_layout=self.kv_layout,
             decode_query_size=self.decode_query_size,
         )
+
+    def _run_tree_dflash2_forward(
+        self,
+        layer: AttentionLayer,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: AttentionMetadata,
+    ) -> torch.Tensor:
+        """Tree-DFlash2 target attention: CACHE_ONLY prefix attention merged
+        via LSE with local ancestor-masked tree attention (zero KV pollution).
+        """
+        from vllm_torchtpu.spec_decode.tree_dflash2 import (
+            merge_prefix_and_tree_attention,
+            tree_masked_local_attention,
+        )
+
+        k_scale = v_scale = None
+        if self.kv_cache_quantized_dtype:
+            k_scale, v_scale = _resolve_int8_kv_scales(
+                layer, self.kv_cache_quantized_dtype
+            )
+        if self.rpa_tree_cache_kernel is None:
+            self.rpa_tree_cache_kernel, _ = _build_dcp_kernels(
+                sliding_window=self.sliding_window,
+                sm_scale=self.scale,
+                logits_soft_cap=self.logits_soft_cap,
+                q_scale=None,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                cp_group_size=1,
+                cp_rank=0,
+                kv_layout=self.kv_layout,
+                decode_query_size=self.decode_query_size,
+            )
+
+        prefix_lens = cast(torch.Tensor, attn_metadata.tree_prefix_lens)
+        ancestor_mask = cast(torch.Tensor, attn_metadata.tree_ancestor_mask)
+        # 1. Prefix KV attention (CACHE_ONLY, returns (out, lse), no KV writes)
+        prefix_out, prefix_lse = self.rpa_tree_cache_kernel(
+            kv_cache,
+            query,
+            key,
+            value,
+            prefix_lens,
+            attn_metadata.block_tables,
+            attn_metadata.query_start_loc,
+            attn_metadata.request_distribution,
+            None,
+            k_scale,
+            v_scale,
+        )
+
+        # 2. Local ancestor-masked attention over the R * T active tree tokens
+        num_reqs, tree_size, _ = ancestor_mask.shape
+        n_tree_tokens = num_reqs * tree_size
+        q_tree = query[:n_tree_tokens].view(num_reqs, tree_size, query.shape[1], query.shape[2])
+        k_tree = key[:n_tree_tokens].view(num_reqs, tree_size, key.shape[1], key.shape[2])
+        v_tree = value[:n_tree_tokens].view(num_reqs, tree_size, value.shape[1], value.shape[2])
+        # Dequantize local K/V if kv_cache_quantized_dtype quantized them above.
+        if self.kv_cache_quantized_dtype and k_scale is not None and v_scale is not None:
+            k_tree = k_tree.to(query.dtype) * k_scale
+            v_tree = v_tree.to(query.dtype) * v_scale
+        tree_out, tree_lse = tree_masked_local_attention(
+            q_tree,
+            k_tree,
+            v_tree,
+            ancestor_mask,
+            scale=self.scale,
+            soft_cap=self.logits_soft_cap,
+        )
+        tree_out_flat = tree_out.reshape(n_tree_tokens, query.shape[1], query.shape[2])
+        tree_lse_flat = tree_lse.reshape(n_tree_tokens, query.shape[1])
+
+        # 3. Numerically stable LSE merge of prefix + tree outputs
+        merged = merge_prefix_and_tree_attention(
+            prefix_out[:n_tree_tokens],
+            prefix_lse[:n_tree_tokens],
+            tree_out_flat,
+            tree_lse_flat,
+        )
+        if n_tree_tokens < query.shape[0]:
+            out = prefix_out.clone()
+            out[:n_tree_tokens] = merged.to(prefix_out.dtype)
+            return out
+        return merged.to(query.dtype)
 
     def _validate_pcp_streaming_support(self, skip_kv_update: bool) -> None:
         unsupported_features = []
@@ -1955,6 +2043,21 @@ class PallasAttentionBackendImpl(AttentionImpl):
         ctx = get_vllm_model_wrapper_context()
         vllm_config = cast("VllmConfig | None", ctx.vllm_config)
         parallel_config = None if vllm_config is None else vllm_config.parallel_config
+
+        if (
+            getattr(attn_metadata, "tree_ancestor_mask", None) is not None
+            and getattr(attn_metadata, "tree_prefix_lens", None) is not None
+        ):
+            outputs = self._run_tree_dflash2_forward(
+                layer, query, key, value, kv_cache, attn_metadata
+            )
+            if outputs.shape[-1] > self.head_size:
+                outputs = outputs[..., : self.head_size]
+            if query_dim == 2:
+                outputs = outputs.reshape(q_len, self.num_heads * self.head_size)
+            if output is not None:
+                output.copy_(outputs)
+            return outputs
 
         if self.dcp_world_size > 1:
             if sink is not None or ctx.kv_cache_bundle is not None:
