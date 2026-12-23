@@ -37,10 +37,10 @@ On CUDA/SM80 (`vllm-sm80`), LMCache offloads evicted KV prefix blocks to Host DR
 ```bash
 --kv-transfer-config '{
   "kv_connector": "TPURaidenOffloadingConnector",
+  "kv_connector_module_path": "vllm_torchtpu.offload.raiden_connector",
   "kv_role": "kv_both",
   "kv_connector_extra_config": {
-    "num_cpu_blocks": ...,
-    "max_cpu_bytes": 42949672960
+    "cpu_bytes_to_use": 17179869184
   }
 }'
 ```

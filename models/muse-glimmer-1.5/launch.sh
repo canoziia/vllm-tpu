@@ -6,6 +6,14 @@
 #   - Native TPU Raiden Host-RAM KV Offload (LMCache-equivalent L1/L2 prefix caching)
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SCRIPT_DIR}/.env" ]]; then
+  set -a
+  # shellcheck source=/dev/null
+  source "${SCRIPT_DIR}/.env"
+  set +a
+fi
+
 MODEL_PATH="${MODEL_PATH:-/content/models/Muse-Glimmer-1.5-30B-INT4}"
 DRAFT_MODEL_PATH="${DRAFT_MODEL_PATH:-/content/models/Muse-Glimmer-1.5-30B-INT4-assistant}"
 HOST="${VLLM_HOST:-0.0.0.0}"
@@ -28,9 +36,12 @@ LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY:-0}"
 # natively with tp=1 DFlash2 drafter + kv_update_only RPA v3 kernels.
 export VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-NHD}"
 export VLLM_TPU_TREE_DFLASH2="${VLLM_TPU_TREE_DFLASH2:-0}"
-export VLLM_TPU_TREE_DFLASH2_SIZE="${VLLM_TPU_TREE_DFLASH2_SIZE:-32}"
+export VLLM_TPU_TREE_SIZE="${VLLM_TPU_TREE_SIZE:-16}"
 export VLLM_TPU_INT8_KV_K_SCALE="${VLLM_TPU_INT8_KV_K_SCALE:-0.0625}"
 export VLLM_TPU_INT8_KV_V_SCALE="${VLLM_TPU_INT8_KV_V_SCALE:-0.0625}"
+if [[ -z "${VLLM_TPU_INT8_KV_SCALES_PATH:-}" && -f "${SCRIPT_DIR}/int8_kv_scales.json" ]]; then
+  export VLLM_TPU_INT8_KV_SCALES_PATH="${SCRIPT_DIR}/int8_kv_scales.json"
+fi
 
 ARGS=(
   vllm serve "${MODEL_PATH}"

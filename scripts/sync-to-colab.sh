@@ -59,6 +59,8 @@ base64 "$TMP_TAR" | colab_ssh "base64 -d > /tmp/vllm-tpu-sync.tar.gz && \
   mkdir -p /tmp/vllm-tpu-unpack && \
   tar -xzf /tmp/vllm-tpu-sync.tar.gz -C /tmp/vllm-tpu-unpack && \
   cp -a /tmp/vllm-tpu-unpack/main/. '${REMOTE_ROOT}/' && \
+  mkdir -p '${REMOTE_ROOT}/patches' && \
+  cp -a /tmp/vllm-tpu-unpack/patches/. '${REMOTE_ROOT}/patches/' && \
   if [ -d '${REMOTE_ROOT}/src/vllm' ] && [ -d /tmp/vllm-tpu-unpack/patches/vllm ]; then \
     cp -a /tmp/vllm-tpu-unpack/patches/vllm/. '${REMOTE_ROOT}/src/vllm/'; \
   fi && \
