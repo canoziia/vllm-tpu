@@ -43,9 +43,13 @@ class DraftTreeBatch:
     # [R, M, M] boolean ancestor attention mask (True iff col is ancestor or self).
     attn_mask: torch.Tensor
     # [R, N] best linear chain extracted from the tree (fallback / adaptive conf).
-    linear_draft_ids: torch.Tensor
+    linear_draft_ids: torch.Tensor | None = None
     # [R, N] per-step marginal survival confidence for adaptive verification.
-    linear_confidences: torch.Tensor
+    linear_confidences: torch.Tensor | None = None
+
+    @property
+    def ancestor_mask(self) -> torch.Tensor:
+        return self.attn_mask
 
 
 def build_tree_ancestor_mask(parent_idx: torch.Tensor) -> torch.Tensor:
@@ -207,6 +211,7 @@ def tree_masked_local_attention(
     v: torch.Tensor,  # [R, M, H_kv, D]
     tree_mask: torch.Tensor,  # [R, M, M] bool
     sm_scale: float,
+    soft_cap: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact masked local self-attention over the M tree nodes.
 
@@ -228,6 +233,8 @@ def tree_masked_local_attention(
     vt = v_exp.transpose(1, 2).float()
 
     scores = torch.matmul(qt, kt.transpose(-1, -2)) * sm_scale  # [R, H_q, M, M]
+    if soft_cap is not None and soft_cap > 0.0:
+        scores = torch.tanh(scores / soft_cap) * soft_cap
     mask_4d = tree_mask.unsqueeze(1)  # [R, 1, M, M]
     scores = scores.masked_fill(~mask_4d, float("-inf"))
 
@@ -247,11 +254,12 @@ def merge_prefix_and_tree_attention(
     v_tree: torch.Tensor,  # [R, M, H_kv, D]
     tree_mask: torch.Tensor,  # [R, M, M]
     sm_scale: float,
+    soft_cap: float | None = None,
 ) -> torch.Tensor:
     """Combine cached-prefix RPA output with exact tree-masked local attention."""
     r, m, h_q, d = q_tree.shape
     out_tree, lse_tree = tree_masked_local_attention(
-        q_tree, k_tree, v_tree, tree_mask, sm_scale
+        q_tree, k_tree, v_tree, tree_mask, sm_scale, soft_cap=soft_cap
     )
     combined_out, _ = merge_attn_results(
         out_prefix.float(),
@@ -312,3 +320,101 @@ def verify_dflash2_tree_greedy(
         all_tokens.append(emitted)
         all_nodes.append(nodes)
     return all_tokens, all_nodes
+
+
+def verify_dflash2_tree_greedy_tensors(
+    tree: DraftTreeBatch,
+    target_next_tokens: torch.Tensor,
+    invalid_token_id: int = -1,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Tensor-returning wrapper around ``verify_dflash2_tree_greedy``.
+
+    Returns:
+        accepted_tokens: ``[R, M]`` int32 padded with ``invalid_token_id``
+        num_accepted: ``[R]`` int32 accepted token counts (1..M)
+        accepted_path_idx: ``[R, M]`` int32 winning tree node indices (0-padded)
+    """
+    num_reqs, tree_size = tree.token_ids.shape
+    all_tokens, all_nodes = verify_dflash2_tree_greedy(
+        target_next_tokens=target_next_tokens,
+        tree_token_ids=tree.token_ids,
+        tree_parent=tree.parent_idx,
+        max_accept_len=tree_size,
+    )
+    device = target_next_tokens.device
+    tok_out = torch.full(
+        (num_reqs, tree_size), invalid_token_id, dtype=torch.int32
+    )
+    cnt_out = torch.zeros((num_reqs,), dtype=torch.int32)
+    path_out = torch.zeros((num_reqs, tree_size), dtype=torch.int32)
+    for r, (toks, nodes) in enumerate(zip(all_tokens, all_nodes, strict=True)):
+        n_t = min(len(toks), tree_size)
+        n_p = min(len(nodes), tree_size)
+        tok_out[r, :n_t] = torch.tensor(toks[:n_t], dtype=torch.int32)
+        cnt_out[r] = n_t
+        path_out[r, :n_p] = torch.tensor(nodes[:n_p], dtype=torch.int32)
+    return tok_out.to(device), cnt_out.to(device), path_out.to(device)
+
+
+def compact_tree_kv_cache_5d(
+    kv_cache: torch.Tensor,
+    block_tables: torch.Tensor,
+    prefix_lens: torch.Tensor,
+    accepted_path_idx: torch.Tensor,
+) -> None:
+    """Compact winning Tree-DFlash2 KV entries into contiguous slots
+    ``prefix_len .. prefix_len + T - 1`` inside a 5D TPU RPA v3 KV cache.
+    """
+    if kv_cache.ndim != 5:
+        return
+    num_reqs, tree_size = accepted_path_idx.shape
+    page_size = int(kv_cache.shape[1])
+    if block_tables.ndim == 1:
+        max_blocks = block_tables.shape[0] // max(1, prefix_lens.shape[0])
+        bt_2d = block_tables.view(-1, max_blocks)
+    else:
+        bt_2d = block_tables
+
+    req_rows = torch.arange(num_reqs, device=kv_cache.device, dtype=torch.long)[:, None]
+    offsets = torch.arange(tree_size, device=kv_cache.device, dtype=torch.long)[None, :]
+    p_lens = prefix_lens[:num_reqs].to(torch.long)[:, None]
+
+    src_pos = p_lens + accepted_path_idx.to(torch.long)
+    dst_pos = p_lens + offsets
+
+    src_pages = bt_2d[req_rows, src_pos // page_size].to(torch.long)
+    src_offs = src_pos % page_size
+    dst_pages = bt_2d[req_rows, dst_pos // page_size].to(torch.long)
+    dst_offs = dst_pos % page_size
+
+    # Read all winning rows before writing back (safe under arbitrary permutations).
+    gathered = kv_cache[src_pages, src_offs].clone()
+    kv_cache[dst_pages, dst_offs] = gathered
+
+
+def compact_tree_aux_hidden(
+    aux_hidden_states: list[torch.Tensor],
+    accepted_path_idx: torch.Tensor,
+) -> list[torch.Tensor]:
+    """Reorder the first ``R * T`` rows of each target aux hidden state tensor
+    along ``accepted_path_idx [R, T]`` so DFlash2 context-KV updates write
+    only the winning root-to-leaf path in contiguous order.
+    """
+    if not aux_hidden_states:
+        return aux_hidden_states
+    num_reqs, tree_size = accepted_path_idx.shape
+    n_tree_tokens = num_reqs * tree_size
+    base = (
+        torch.arange(num_reqs, device=accepted_path_idx.device, dtype=torch.long)[:, None]
+        * tree_size
+    )
+    flat_idx = (base + accepted_path_idx.to(torch.long)).reshape(-1)
+    compacted: list[torch.Tensor] = []
+    for h in aux_hidden_states:
+        if h.shape[0] < n_tree_tokens:
+            compacted.append(h)
+            continue
+        out = h.clone()
+        out[:n_tree_tokens] = h[flat_idx]
+        compacted.append(out)
+    return compacted

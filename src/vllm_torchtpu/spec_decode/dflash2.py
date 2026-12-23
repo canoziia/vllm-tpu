@@ -48,7 +48,7 @@ from vllm_torchtpu.spec_decode.dflash2_layers import (
 from vllm_torchtpu.spec_decode.tree_dflash2 import (
     DraftTreeBatch,
     build_dflash2_tree,
-    verify_dflash2_tree_greedy,
+    verify_dflash2_tree_greedy_tensors,
 )
 
 logger = init_logger(__name__)
@@ -146,6 +146,12 @@ class DFlash2Proposer(DFlashProposer):
         self.use_confidence_head: bool = bool(spec.enable_adaptive_verification)
         self._draft_confidences: DraftConfidences | None = None
         self._last_draft_trees: list[DraftTreeBatch] | None = None
+        # Per-request pending Tree-DFlash2 topology for the next target verify
+        # step: req_id -> (parent_idx [T], depth [T], ancestor_mask [T, T]).
+        self._pending_trees_by_req: dict[
+            str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = {}
+        self._step_tree_req_ids: set[str] = set()
 
     def configure_step_controls(
         self, spec_control_overrides: dict[str, dict[str, Any]] | None
@@ -154,11 +160,14 @@ class DFlash2Proposer(DFlashProposer):
         if not spec_control_overrides:
             self._step_tree_enabled = self._default_tree_enabled
             self._step_tree_size = self._default_tree_size
+            self._step_tree_req_ids = set()
             return
-        any_tree = any(
-            bool(ctrl.get("tree_dflash2", self._default_tree_enabled))
-            for ctrl in spec_control_overrides.values()
-        )
+        tree_req_ids = {
+            req_id
+            for req_id, ctrl in spec_control_overrides.items()
+            if bool(ctrl.get("tree_dflash2", self._default_tree_enabled))
+        }
+        any_tree = bool(tree_req_ids)
         max_tree_size = max(
             (
                 int(ctrl.get("tree_size", self._default_tree_size))
@@ -167,7 +176,46 @@ class DFlash2Proposer(DFlashProposer):
             default=self._default_tree_size,
         )
         self._step_tree_enabled = any_tree
-        self._step_tree_size = max(2, min(64, max_tree_size))
+        # Cap active tree_size to block_size (= 1 + K) so every verify window
+        # fits natively inside the scheduler's 1 + K KV slot allocation.
+        self._step_tree_size = max(2, min(self.block_size, max_tree_size))
+        self._step_tree_req_ids = tree_req_ids
+
+    def pop_active_tree_for_chunk(
+        self,
+        req_ids: list[str],
+        query_lens: list[int],
+        input_ids: torch.Tensor,
+    ) -> DraftTreeBatch | None:
+        """Consume pending Tree-DFlash2 topologies if every request in the chunk
+        has a matching full-window pending tree; otherwise clear stale entries
+        and return None (falling back to standard linear verification).
+        """
+        if not self._pending_trees_by_req or not req_ids:
+            return None
+        entries = [self._pending_trees_by_req.pop(rid, None) for rid in req_ids]
+        if any(e is None for e in entries):
+            return None
+        tree_size = int(entries[0][0].shape[0])
+        if any(
+            int(e[0].shape[0]) != tree_size or int(ql) != tree_size
+            for e, ql in zip(entries, query_lens, strict=True)
+        ):
+            return None
+        num_reqs = len(req_ids)
+        n_tokens = num_reqs * tree_size
+        if input_ids.shape[0] < n_tokens:
+            return None
+        token_ids = input_ids[:n_tokens].view(num_reqs, tree_size)
+        parent_idx = torch.stack([e[0] for e in entries], dim=0)
+        depth = torch.stack([e[1] for e in entries], dim=0)
+        ancestor_mask = torch.stack([e[2] for e in entries], dim=0)
+        return DraftTreeBatch(
+            token_ids=token_ids,
+            parent_idx=parent_idx,
+            depth=depth,
+            attn_mask=ancestor_mask,
+        )
 
     def take_draft_confidences(self) -> DraftConfidences | None:
         """Consume the latest per-chunk draft confidences ``DraftConfidences``."""
@@ -351,14 +399,30 @@ class DFlash2Proposer(DFlashProposer):
                 token_ids=tree_tokens,
                 parent_idx=parent_idx,
                 depth=depth,
-                ancestor_mask=ancestor_mask,
+                attn_mask=ancestor_mask,
             )
             if self._last_draft_trees is None:
                 self._last_draft_trees = []
             self._last_draft_trees.append(tree)
+            if chunk is not None:
+                req_ids = self.runner.input_batch.req_ids[
+                    chunk.start_index : chunk.start_index + chunk.num_reqs
+                ]
+                for row_idx, rid in enumerate(req_ids):
+                    if (
+                        self._default_tree_enabled
+                        or rid in self._step_tree_req_ids
+                    ):
+                        self._pending_trees_by_req[rid] = (
+                            parent_idx[row_idx],
+                            depth[row_idx],
+                            ancestor_mask[row_idx],
+                        )
+                    else:
+                        self._pending_trees_by_req.pop(rid, None)
             # Return the first K non-anchor draft tokens to satisfy the
             # scheduler's [R, K] draft token contract; the full tree topology
-            # is attached via self._last_draft_trees.
+            # is attached via self._last_draft_trees and _pending_trees_by_req.
             k = self.block_size - 1
             return tree_tokens[:, 1 : 1 + k], confs
 
@@ -373,4 +437,4 @@ class DFlash2Proposer(DFlashProposer):
         target_argmax: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Exact greedy tree verification on TPU."""
-        return verify_dflash2_tree_greedy(tree, target_argmax)
+        return verify_dflash2_tree_greedy_tensors(tree, target_argmax)

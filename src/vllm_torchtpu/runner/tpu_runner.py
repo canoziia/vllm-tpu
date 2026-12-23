@@ -328,6 +328,11 @@ class ExecuteModelState:
         distributed_sampling_ops.DistributedSamplingMode | None
     ] = field(default_factory=list)
     kv_save_nan_check: KVSaveNanCheck | None = None
+    # Per chunk, active Tree-DFlash2 verification state (None on linear steps):
+    # tuple of (DraftTreeBatch, prefix_lens [max_num_reqs], block_tables).
+    active_tree_states: list[tuple[Any, torch.Tensor, torch.Tensor] | None] = field(
+        default_factory=list
+    )
     prompt_logprobs_chunks: list[prompt_logprobs.PromptLogprobsChunk] = field(
         default_factory=list
     )
@@ -5024,6 +5029,7 @@ class TPUModelRunner(GPUModelRunner):
         pooler_output_list = []
         num_reqs_list = []
         spec_decode_metadata_list = []
+        active_tree_states: list[tuple[Any, torch.Tensor, torch.Tensor] | None] = []
         mamba_state_indices_list: list[list[torch.Tensor] | None] = []
         mamba_boundary_plans: list[spec_boundary_state.SpecBoundaryPlan | None] = []
         draft_chunks: list[DraftChunkInputs] = []
@@ -5202,6 +5208,67 @@ class TPUModelRunner(GPUModelRunner):
                     f"max={trace_kwargs['max_kv_len']}"
                 )
 
+            active_tree_state: tuple[Any, torch.Tensor, torch.Tensor] | None = None
+            positions_for_forward = self.position_ids
+            if (
+                isinstance(self.drafter, DFlash2Proposer)
+                and spec_decode_metadata is not None
+                and input_ids is not None
+                and not self.uses_mrope
+            ):
+                chunk_req_ids = cast(
+                    list[str],
+                    self.input_batch.req_ids[start_index : start_index + num_reqs],
+                )
+                chunk_qlens = [
+                    int(
+                        self.query_start_loc_np[i + 1] - self.query_start_loc_np[i]
+                    )
+                    for i in range(num_reqs)
+                ]
+                active_tree = self.drafter.pop_active_tree_for_chunk(
+                    chunk_req_ids, chunk_qlens, input_ids
+                )
+                if active_tree is not None:
+                    tree_size = int(active_tree.depth.shape[1])
+                    n_tree_tokens = num_reqs * tree_size
+                    # Rewrite active tree query positions to base_pos + depth[r, node].
+                    base_pos = self.position_ids[:n_tree_tokens].view(
+                        num_reqs, tree_size
+                    )[:, :1]
+                    tree_pos = (
+                        base_pos + active_tree.depth.to(self.position_ids.dtype)
+                    ).reshape(-1)
+                    positions_for_forward = self.position_ids.clone()
+                    positions_for_forward[:n_tree_tokens] = tree_pos
+                    # Attach ancestor_mask & committed prefix_lens onto every
+                    # target AttentionMetadata layer so _run_tree_dflash2_forward runs.
+                    md_items = (
+                        list(attn_metadata.values())
+                        if isinstance(attn_metadata, dict)
+                        else [attn_metadata]
+                    )
+                    first_prefix_lens = None
+                    first_block_tables = None
+                    for md_item in md_items:
+                        if md_item is None or not hasattr(md_item, "seq_lens"):
+                            continue
+                        p_lens = torch.clamp(
+                            cast(torch.Tensor, md_item.seq_lens) - tree_size, min=0
+                        )
+                        md_item.tree_ancestor_mask = active_tree.ancestor_mask
+                        md_item.tree_prefix_lens = p_lens
+                        if first_prefix_lens is None:
+                            first_prefix_lens = p_lens
+                            first_block_tables = cast(torch.Tensor, md_item.block_tables)
+                    if first_prefix_lens is not None and first_block_tables is not None:
+                        active_tree_state = (
+                            active_tree,
+                            first_prefix_lens,
+                            first_block_tables,
+                        )
+            active_tree_states.append(active_tree_state)
+
             with (
                 TraceAnnotation(
                     name=trace_name,
@@ -5226,7 +5293,7 @@ class TPUModelRunner(GPUModelRunner):
                 if model_kwargs is None:
                     hidden_states, aux_hidden_states = self.forward_model(
                         input_ids=input_ids,
-                        positions=self.position_ids,
+                        positions=positions_for_forward,
                         inputs_embeds=inputs_embeds,
                         intermediate_tensors=intermediate_tensors,
                     )
@@ -5235,7 +5302,7 @@ class TPUModelRunner(GPUModelRunner):
                     # (e.g. the omni runner) are unchanged.
                     hidden_states, aux_hidden_states = self._forward_model_with_kwargs(
                         input_ids,
-                        self.position_ids,
+                        positions_for_forward,
                         inputs_embeds,
                         intermediate_tensors,
                         model_kwargs,
@@ -5425,6 +5492,7 @@ class TPUModelRunner(GPUModelRunner):
             pooler_output_list=pooler_output_list,
             num_reqs_list=num_reqs_list,
             spec_decode_metadata_list=spec_decode_metadata_list,
+            active_tree_states=active_tree_states,
             draft_chunks=draft_chunks,
             mamba_state_indices_list=mamba_state_indices_list,
             mamba_boundary_plans=mamba_boundary_plans,
@@ -6144,6 +6212,7 @@ class TPUModelRunner(GPUModelRunner):
         min_toks: min_tokens_mask.MinTokensState | None = None,
         processors: Sequence[chunk_processors.SpecChunkProcessor] = (),
         chunk_context: tuple[Any, int, Any] | None = None,
+        active_tree_state: tuple[Any, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Bonus-token sampling + draft rejection for one spec-verify chunk.
 
@@ -6297,6 +6366,57 @@ class TPUModelRunner(GPUModelRunner):
             # Greedy verification ignores q, so an all-greedy chunk after a
             # probabilistic draft step skips the upload and full-vocab gather.
             draft_probs = self._gather_spec_draft_probs(md, cur_start_idx, cur_end_idx)
+        if (
+            active_tree_state is not None
+            and not do_sampling
+            and not self.rejection_sampler.synthetic_mode
+        ):
+            from vllm_torchtpu.spec_decode.tree_dflash2 import (
+                compact_tree_aux_hidden,
+                compact_tree_kv_cache_5d,
+                verify_dflash2_tree_greedy_tensors,
+            )
+
+            active_tree, tree_prefix_lens, tree_block_tables = active_tree_state
+            num_tree_reqs, tree_size = active_tree.token_ids.shape
+            k_drafts = tree_size - 1
+            if target_argmax is not None:
+                t_arg = target_argmax[: num_tree_reqs * k_drafts].view(
+                    num_tree_reqs, k_drafts
+                )
+            else:
+                assert target_logits is not None
+                t_arg = target_logits[: num_tree_reqs * k_drafts].argmax(dim=-1).view(
+                    num_tree_reqs, k_drafts
+                )
+            b_arg = bonus_token_ids[:num_tree_reqs].view(num_tree_reqs, 1)
+            all_argmax = torch.cat([t_arg, b_arg], dim=1)
+            accepted_tokens, _, accepted_path_idx = verify_dflash2_tree_greedy_tensors(
+                active_tree, all_argmax, invalid_token_id=INVALID_TOKEN_ID
+            )
+            # Compact winning root-to-leaf KV entries across all target layers.
+            for kv_cache in self.kv_caches:
+                if kv_cache is not None and kv_cache.ndim == 5:
+                    compact_tree_kv_cache_5d(
+                        kv_cache,
+                        tree_block_tables,
+                        tree_prefix_lens,
+                        accepted_path_idx,
+                    )
+            # Compact captured target aux hidden states for the drafter's
+            # context-KV update so the drafter also sees only the winning path.
+            if draft_chunk is not None and draft_chunk.aux_hidden_states:
+                draft_chunk.aux_hidden_states = compact_tree_aux_hidden(
+                    draft_chunk.aux_hidden_states, accepted_path_idx
+                )
+            padded_rows = int(md.draft_lengths.shape[0])
+            next_tokens = fit_rows(
+                accepted_tokens.to(torch.int32), padded_rows, INVALID_TOKEN_ID
+            )
+            for proc in processors:
+                proc.finish(next_tokens)
+            return next_tokens
+
         next_tokens = self.rejection_sampler(
             draft_token_ids=draft_token_ids,
             num_draft_tokens=md.draft_lengths,
@@ -6484,13 +6604,27 @@ class TPUModelRunner(GPUModelRunner):
                 if len(state.draft_chunks) == len(state.logits_list)
                 else [None] * len(state.logits_list)
             )
-            for logits, num_reqs, md, mamba_indices, boundary_plan, draft_chunk in zip(
+            tree_states = (
+                state.active_tree_states
+                if len(state.active_tree_states) == len(state.logits_list)
+                else [None] * len(state.logits_list)
+            )
+            for (
+                logits,
+                num_reqs,
+                md,
+                mamba_indices,
+                boundary_plan,
+                draft_chunk,
+                active_tree_state,
+            ) in zip(
                 state.logits_list,
                 state.num_reqs_list,
                 state.spec_decode_metadata_list,
                 mamba_idx_list,
                 boundary_plans,
                 draft_chunks,
+                tree_states,
             ):
                 cur_end_idx = cur_start_idx + num_reqs
                 if md is not None:
@@ -6513,6 +6647,7 @@ class TPUModelRunner(GPUModelRunner):
                             min_toks,
                             spec_processors,
                             (mamba_indices, num_reqs, draft_chunk),
+                            active_tree_state=active_tree_state,
                         )
                     owned_offsets = None
                     if isinstance(next_tokens, tuple):

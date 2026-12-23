@@ -1510,7 +1510,6 @@ class PallasAttentionBackendImpl(AttentionImpl):
         """
         from vllm_torchtpu.spec_decode.tree_dflash2 import (
             merge_prefix_and_tree_attention,
-            tree_masked_local_attention,
         )
 
         k_scale = v_scale = None
@@ -1549,7 +1548,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             v_scale,
         )
 
-        # 2. Local ancestor-masked attention over the R * T active tree tokens
+        # 2-3. Local ancestor-masked attention over R * T tree tokens + LSE merge
         num_reqs, tree_size, _ = ancestor_mask.shape
         n_tree_tokens = num_reqs * tree_size
         q_tree = query[:n_tree_tokens].view(num_reqs, tree_size, query.shape[1], query.shape[2])
@@ -1559,24 +1558,47 @@ class PallasAttentionBackendImpl(AttentionImpl):
         if self.kv_cache_quantized_dtype and k_scale is not None and v_scale is not None:
             k_tree = k_tree.to(query.dtype) * k_scale
             v_tree = v_tree.to(query.dtype) * v_scale
-        tree_out, tree_lse = tree_masked_local_attention(
+        merged = merge_prefix_and_tree_attention(
+            prefix_out[:n_tree_tokens],
+            prefix_lse[:n_tree_tokens],
             q_tree,
             k_tree,
             v_tree,
             ancestor_mask,
-            scale=self.scale,
+            self.scale,
             soft_cap=self.logits_soft_cap,
         )
-        tree_out_flat = tree_out.reshape(n_tree_tokens, query.shape[1], query.shape[2])
-        tree_lse_flat = tree_lse.reshape(n_tree_tokens, query.shape[1])
 
-        # 3. Numerically stable LSE merge of prefix + tree outputs
-        merged = merge_prefix_and_tree_attention(
-            prefix_out[:n_tree_tokens],
-            prefix_lse[:n_tree_tokens],
-            tree_out_flat,
-            tree_lse_flat,
-        )
+        # 4. Write the T tree tokens' K/V into temporary slots
+        #    [prefix_len .. prefix_len + T - 1] AFTER prefix CACHE_ONLY
+        #    completed, so sibling K/V never leaks into this step's attention
+        #    and compact_tree_kv_cache_5d can compact the winning path in-place.
+        if (
+            self.kv_sharing_target_layer_name is None
+            and "kv_update_only" in inspect.signature(self._kernel_entry).parameters
+        ):
+            kv_write_kernel = self._build_rpa_kernel(
+                None,
+                k_scale,
+                v_scale,
+                skip_kv_update=False,
+                use_pcp_streaming=False,
+                cp_kv_cache_interleave_size=0,
+                block_major=self._bm_kernel,
+                kv_update_only=True,
+            )
+            kv_write_kernel(
+                kv_cache,
+                query,
+                key,
+                value,
+                attn_metadata.seq_lens,
+                attn_metadata.block_tables,
+                attn_metadata.query_start_loc,
+                attn_metadata.request_distribution,
+                None,
+            )
+
         if n_tree_tokens < query.shape[0]:
             out = prefix_out.clone()
             out[:n_tree_tokens] = merged.to(prefix_out.dtype)
