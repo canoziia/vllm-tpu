@@ -384,6 +384,10 @@ class SchedulerOutput:
     # drafter can skip proposing them.
     skip_drafts: bool = False
 
+    # Per-request runtime speculative overrides from vllm_xargs
+    # (req_id -> {"spec_k": int|None, "tree_dflash2": bool|None, "tree_size": int|None}).
+    spec_control_overrides: dict[str, dict[str, int | bool | None]] | None = None
+
     # Publish these events once this step's worker output is processed, even
     # when the step schedules no tokens but frees encoder cache entries.
     encoder_cache_events: "list[ECCacheEvent] | None" = None

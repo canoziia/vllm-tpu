@@ -577,6 +577,10 @@ class Scheduler(SchedulerInterface):
             num_new_tokens: Tokens scheduled for this step.
 
         """
+        # Case 0: explicit per-request spec_k == 0 disables drafting.
+        if getattr(request, "verification_draft_limit", None) == 0:
+            return True
+
         # Case 1: a non-final prefill chunk stops before the request's last
         # known token, so this step samples nothing.
         if num_computed_tokens + num_new_tokens < request.num_tokens:
@@ -1119,6 +1123,11 @@ class Scheduler(SchedulerInterface):
                     - request.num_tokens
                     - request.num_output_placeholders
                 )
+                req_spec_limit = getattr(request, "verification_draft_limit", None)
+                if req_spec_limit is not None:
+                    num_scheduled_spec_tokens = min(
+                        num_scheduled_spec_tokens, req_spec_limit
+                    )
                 if num_scheduled_spec_tokens > 0:
                     spec_token_ids = request.spec_token_ids
                     if len(spec_token_ids) > num_scheduled_spec_tokens:
@@ -1517,6 +1526,7 @@ class Scheduler(SchedulerInterface):
                     # Not for diffusion where draft tokens can't be padded.
                     if (
                         (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
+                        and getattr(request, "verification_draft_limit", None) is None
                         and self.num_sampled_tokens_per_step > 0
                         and num_new_tokens == 1
                         and not prefill_scheduled
@@ -1984,6 +1994,26 @@ class Scheduler(SchedulerInterface):
                 len(num_scheduled_tokens)
             ]
 
+        # Collect per-request runtime speculative overrides (spec_k / tree_dflash2).
+        spec_control_overrides: dict[str, dict[str, int | bool | None]] | None = None
+        for req_id in num_scheduled_tokens:
+            req_obj = self.requests.get(req_id)
+            if req_obj is None:
+                continue
+            ctrl = getattr(req_obj, "tpu_spec_control", None)
+            if ctrl is not None and (
+                ctrl.spec_k is not None
+                or ctrl.tree_dflash2 is not None
+                or ctrl.tree_size is not None
+            ):
+                if spec_control_overrides is None:
+                    spec_control_overrides = {}
+                spec_control_overrides[req_id] = {
+                    "spec_k": ctrl.spec_k,
+                    "tree_dflash2": ctrl.tree_dflash2,
+                    "tree_size": ctrl.tree_size,
+                }
+
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=cached_reqs_data,
@@ -2012,6 +2042,7 @@ class Scheduler(SchedulerInterface):
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
+            spec_control_overrides=spec_control_overrides,
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
@@ -3464,6 +3495,9 @@ class Scheduler(SchedulerInterface):
                 continue
 
             # Add newly generated spec token ids to the request.
+            req_spec_limit = getattr(request, "verification_draft_limit", None)
+            if req_spec_limit is not None:
+                spec_token_ids = spec_token_ids[:req_spec_limit]
             request.spec_token_ids = self.structured_output_manager.trim_spec_tokens(
                 request, spec_token_ids
             )
@@ -3512,6 +3546,16 @@ class Scheduler(SchedulerInterface):
 
     def add_request(self, request: Request) -> None:
         self._idle_step = None
+        if request.sampling_params is not None and request.sampling_params.extra_args:
+            from vllm.v1.core.sched.tpu_spec_control import parse_request_spec_control
+
+            ctrl = parse_request_spec_control(
+                request.sampling_params.extra_args,
+                self.num_spec_tokens,
+            )
+            request.tpu_spec_control = ctrl
+            if ctrl.spec_k is not None:
+                request.verification_draft_limit = ctrl.spec_k
         existing = self.requests.get(request.request_id)
         if existing is not None:
             update = StreamingUpdate.from_request(request)
