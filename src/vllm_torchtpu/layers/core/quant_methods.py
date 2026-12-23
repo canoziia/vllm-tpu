@@ -22,6 +22,7 @@ NVFP4 = "modelopt_fp4"
 # Must match the method name vLLM detects for ModelOpt MIXED_PRECISION checkpoints.
 MODELOPT_MIXED = "modelopt_mixed"
 DEEPSEEK_V4_FP8 = "deepseek_v4_fp8"
+FRACTIONAL_Q4 = "fractional_q4"
 
 
 def get_tpu_quant_method(quant_method: str) -> str:

@@ -797,6 +797,7 @@ class TpuPlatform(Platform):
         "modelopt_fp4",
         "modelopt_mixed",
         "deepseek_v4_fp8",
+        "fractional_q4",
     ]
 
     additional_env_vars: list[str] = [
@@ -1915,7 +1916,16 @@ class TpuPlatform(Platform):
     def is_kv_cache_dtype_supported(
         cls, kv_cache_dtype: str, _model_config: ModelConfig
     ) -> bool:
-        supported = {"auto", "bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2"}
+        supported = {
+            "auto",
+            "bfloat16",
+            "int8",
+            "fp8",
+            "fp8_e4m3",
+            "fp8_e5m2",
+            "int8_swa_bf16",
+            "fp8_swa_bf16",
+        }
         if kv_cache_dtype in supported:
             return True
         # A format a model directory registered for its architectures.

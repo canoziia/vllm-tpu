@@ -41,6 +41,9 @@ from vllm_torchtpu.layers.adapter.quantization.deepseek_v4_fp8 import (
     VllmDeepseekV4Fp8Config,
 )
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
+from vllm_torchtpu.layers.adapter.quantization.fractional_q4 import (
+    VllmFractionalQ4Config,
+)
 from vllm_torchtpu.layers.adapter.quantization.modelopt_mixed import (
     VllmModelOptMixedConfig,
 )
@@ -62,9 +65,19 @@ _BUILTIN_QUANT_CONFIGS: dict[str | None, type[VllmQuantConfig]] = {
     quant_methods.MODELOPT_MIXED: VllmModelOptMixedConfig,
     quant_methods.COMPRESSED_TENSORS: VllmCompressedTensorsConfig,
     quant_methods.DEEPSEEK_V4_FP8: VllmDeepseekV4Fp8Config,
+    quant_methods.FRACTIONAL_Q4: VllmFractionalQ4Config,
     # TODO: Add more quantization methods as needed
     # quant_methods.AWQ: VllmAWQConfig,
 }
+
+# Register fractional_q4 with vLLM so ModelConfig._verify_quantization and
+# VllmConfig.get_quantization_config accept both "fractional_q4" and
+# "tpu-fractional_q4".
+if quant_methods.FRACTIONAL_Q4 not in vllm_quantization.QUANTIZATION_METHODS:
+    register_quantization_config(quant_methods.FRACTIONAL_Q4)(VllmFractionalQ4Config)
+register_quantization_config(
+    quant_methods.get_tpu_quant_method(quant_methods.FRACTIONAL_Q4)
+)(VllmFractionalQ4Config)
 
 # Checkpoint quant methods that model directories register for themselves.
 _MODEL_QUANT_CONFIGS: dict[str | None, type[VllmQuantConfig]] = {}

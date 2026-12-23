@@ -1,0 +1,694 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 vllm-tpu contributors
+"""TPU quantization support for Meta Muse Glimmer 1.5 fractional_q4 checkpoints.
+
+Handles:
+  1. Language model linears & lm_head: fractional_q4 (uint4 gs=256 + fp16 scale
+     + fp16 fractional offset), executed via Pallas W4A8 INT8 MXU kernel.
+  2. Language model embed_tokens: packed uint4 in HBM (saving ~2.0 GB HBM),
+     dequantized on-the-fly for gathered token rows.
+  3. DFlash2 drafter linears: fractional_q4 (uint4 gs=256), executed in W4A16
+     (BF16 activations) matching Meta's QAT drafter spec (or W4A8 if configured).
+  4. Vision encoder (PTQ mixed int4_affine gs=32 + int8_symmetric gs=32):
+     loads both schemes cleanly (including stacked qkv_proj where q/k are int4
+     affine and v is int8 symmetric) and dequantizes to BF16 at load time.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable
+from threading import Lock
+from typing import Any, cast
+
+import jax
+import torch
+import torch.nn.functional as F
+from torch.nn.parameter import Parameter
+from torch.tpu import pallas
+from vllm.model_executor.layers.linear import (
+    LinearBase,
+    LinearMethodBase,
+    UnquantizedLinearMethod,
+)
+from vllm.model_executor.layers.quantization.base_config import (
+    QuantizationConfig,
+    QuantizeMethodBase,
+)
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    UnquantizedEmbeddingMethod,
+    VocabParallelEmbedding,
+)
+from vllm.model_executor.parameter import (
+    GroupQuantScaleParameter,
+    PackedvLLMParameter,
+)
+from vllm.model_executor.utils import replace_parameter, set_weight_attrs
+
+from vllm_torchtpu.kernels.quantized_matmul.fractional_q4_kernel import (
+    GROUP_SIZE,
+    fractional_q4_matmul_packed_u8,
+)
+from vllm_torchtpu.layers.adapter.quantization.configs import (
+    VllmQuantConfig,
+    VllmQuantLinearConfig,
+)
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
+
+logger = init_logger(__name__)
+
+FRACTIONAL_Q4_NAME = "fractional_q4"
+
+_UNQUANTIZED_SUBSTRINGS = (
+    "attention_conv",
+    "mlp_conv",
+    "candidate_selector",
+    "vision_adapter",
+    "vision_projection",
+    "patch_embedder",
+    "conv1_linear",
+)
+
+# ---------------------------------------------------------------------------
+# TorchTPU <-> Pallas JAX op bridge
+# ---------------------------------------------------------------------------
+
+_fq4_w4a8_op: Callable | None = None
+_fq4_w4a16_op: Callable | None = None
+_fq4_op_lock = Lock()
+
+
+def _fq4_w4a8_jax(
+    x: jax.Array,
+    w_packed_u8: jax.Array,
+    w_scale: jax.Array,
+    w_zp_scaled: jax.Array,
+) -> jax.Array:
+    return fractional_q4_matmul_packed_u8(
+        x, w_packed_u8, w_scale, w_zp_scaled, quantize_activation=True
+    )
+
+
+def _fq4_w4a16_jax(
+    x: jax.Array,
+    w_packed_u8: jax.Array,
+    w_scale: jax.Array,
+    w_zp_scaled: jax.Array,
+) -> jax.Array:
+    return fractional_q4_matmul_packed_u8(
+        x, w_packed_u8, w_scale, w_zp_scaled, quantize_activation=False
+    )
+
+
+def _get_fq4_op(quantize_activation: bool) -> Callable:
+    global _fq4_w4a8_op, _fq4_w4a16_op
+    if quantize_activation and _fq4_w4a8_op is not None:
+        return _fq4_w4a8_op
+    if not quantize_activation and _fq4_w4a16_op is not None:
+        return _fq4_w4a16_op
+
+    with _fq4_op_lock:
+        if quantize_activation:
+            if _fq4_w4a8_op is None:
+                op = pallas.jax_op("pallas::fractional_q4_w4a8", _fq4_w4a8_jax)
+
+                def _fake_w4a8(x, w_packed_u8, w_scale, w_zp_scaled):
+                    del w_scale, w_zp_scaled
+                    return torch.empty(
+                        x.shape[0], w_packed_u8.shape[0], dtype=x.dtype, device=x.device
+                    )
+
+                op.register_fake(_fake_w4a8)
+                _fq4_w4a8_op = op
+            return _fq4_w4a8_op
+        else:
+            if _fq4_w4a16_op is None:
+                op = pallas.jax_op("pallas::fractional_q4_w4a16", _fq4_w4a16_jax)
+
+                def _fake_w4a16(x, w_packed_u8, w_scale, w_zp_scaled):
+                    del w_scale, w_zp_scaled
+                    return torch.empty(
+                        x.shape[0], w_packed_u8.shape[0], dtype=x.dtype, device=x.device
+                    )
+
+                op.register_fake(_fake_w4a16)
+                _fq4_w4a16_op = op
+            return _fq4_w4a16_op
+
+
+def fractional_q4_linear(
+    x: torch.Tensor,
+    w_packed_u8: torch.Tensor,
+    w_scale: torch.Tensor,
+    w_zp_scaled: torch.Tensor,
+    *,
+    quantize_activation: bool = True,
+) -> torch.Tensor:
+    """Invoke Pallas TPU W4A8/W4A16 fractional_q4 linear."""
+    orig_shape = (*x.shape[:-1], w_packed_u8.shape[0])
+    x_2d = x.reshape(-1, x.shape[-1])
+    out_2d = _get_fq4_op(quantize_activation)(x_2d, w_packed_u8, w_scale, w_zp_scaled)
+    return out_2d.reshape(orig_shape)
+
+
+def _repack_uint4_to_signed_int4_u8(weight_packed: torch.Tensor) -> torch.Tensor:
+    """Convert HF unsigned uint4 packed bytes (q in [0..15]) to signed int4
+    two's-complement packed bytes (q_s = q - 8 in [-8..7]).
+
+    Low nibble (bits 0..3) = even col, high nibble (bits 4..7) = odd col.
+    Note: subtracting 8 mod 16 is identical to XOR with 0x8 on each nibble,
+    i.e. XOR with 0x88 on every byte!
+      q=0 -> 0^8 = 8 (-8 in signed int4)
+      q=7 -> 7^8 = 15 (-1 in signed int4)
+      q=8 -> 8^8 = 0 (0 in signed int4)
+      q=15 -> 15^8 = 7 (+7 in signed int4)
+    """
+    return torch.bitwise_xor(weight_packed, torch.tensor(0x88, dtype=torch.uint8, device=weight_packed.device))
+
+
+def _prepare_scales_and_zp(
+    weight_scale: torch.Tensor,
+    weight_offset: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Convert [N, G] fp16 scale/offset to [G, 1, N] fp32 scale and (offset+8)*scale."""
+    scale_f32 = weight_scale.to(torch.float32)
+    offset_f32 = weight_offset.to(torch.float32)
+    zp_scaled_f32 = (offset_f32 + 8.0) * scale_f32
+    # Kernel layout: [G, 1, N] contiguous fp32
+    w_scale_k = fresh_buffer(scale_f32.transpose(0, 1).contiguous().unsqueeze(1))
+    w_zp_k = fresh_buffer(zp_scaled_f32.transpose(0, 1).contiguous().unsqueeze(1))
+    return w_scale_k, w_zp_k
+
+
+# ---------------------------------------------------------------------------
+# Linear method (language model W4A8 + drafter W4A16)
+# ---------------------------------------------------------------------------
+
+
+class VllmFractionalQ4LinearMethod(LinearMethodBase):
+    """TPU fractional_q4 linear method for Muse Glimmer 1.5 text & DFlash2 drafter."""
+
+    def __init__(
+        self,
+        quant_config: VllmFractionalQ4Config,
+        linear_config: VllmQuantLinearConfig,
+        *,
+        quantize_activation: bool = True,
+    ) -> None:
+        self.quant_config = quant_config
+        self.linear_config = linear_config
+        self.group_size = quant_config.group_size
+        self.quantize_activation = quantize_activation
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        del input_size, output_size, params_dtype
+        output_size_per_partition = sum(output_partition_sizes)
+        if input_size_per_partition % self.group_size != 0:
+            raise ValueError(
+                f"fractional_q4 requires input_size_per_partition "
+                f"({input_size_per_partition}) divisible by group_size ({self.group_size})."
+            )
+
+        weight_loader = extra_weight_attrs.get("weight_loader")
+        num_groups = input_size_per_partition // self.group_size
+
+        weight_packed = PackedvLLMParameter(
+            data=torch.empty(
+                output_size_per_partition,
+                input_size_per_partition // 2,
+                dtype=torch.uint8,
+            ),
+            input_dim=1,
+            output_dim=0,
+            packed_dim=1,
+            packed_factor=2,
+            weight_loader=weight_loader,
+        )
+        weight_scale = GroupQuantScaleParameter(
+            data=torch.empty(
+                output_size_per_partition,
+                num_groups,
+                dtype=torch.float16,
+            ),
+            input_dim=1,
+            output_dim=0,
+            weight_loader=weight_loader,
+        )
+        weight_offset = GroupQuantScaleParameter(
+            data=torch.empty(
+                output_size_per_partition,
+                num_groups,
+                dtype=torch.float16,
+            ),
+            input_dim=1,
+            output_dim=0,
+            weight_loader=weight_loader,
+        )
+
+        layer.register_parameter("weight_packed", weight_packed)
+        layer.register_parameter("weight_scale", weight_scale)
+        layer.register_parameter("weight_offset", weight_offset)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        w_signed_u8 = fresh_buffer(_repack_uint4_to_signed_int4_u8(layer.weight_packed.data))
+        w_scale_k, w_zp_k = _prepare_scales_and_zp(
+            layer.weight_scale.data, layer.weight_offset.data
+        )
+        replace_parameter(
+            layer, "weight_packed", Parameter(w_signed_u8, requires_grad=False)
+        )
+        replace_parameter(
+            layer, "weight_scale", Parameter(w_scale_k, requires_grad=False)
+        )
+        replace_parameter(
+            layer, "weight_offset", Parameter(w_zp_k, requires_grad=False)
+        )
+        if layer.weight_packed.device.type == "tpu":
+            synchronize_tensors(
+                [layer.weight_packed, layer.weight_scale, layer.weight_offset]
+            )
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        out = fractional_q4_linear(
+            x,
+            layer.weight_packed,
+            layer.weight_scale,
+            layer.weight_offset,
+            quantize_activation=self.quantize_activation,
+        )
+        if bias is not None:
+            out = out + bias
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Embedding & LM Head method (keeps embed_tokens + lm_head packed INT4 in HBM)
+# ---------------------------------------------------------------------------
+
+
+class VllmFractionalQ4EmbeddingMethod(QuantizeMethodBase):
+    """Packed INT4 embedding lookup (embed_tokens) and W4A8 matmul (lm_head).
+
+    Keeping both [202048, 6656] tables in packed 4-bit saves ~4.0 GB of TPU HBM
+    and cuts single-stream decode lm_head DMA from 2.69 GB to 0.69 GB.
+    """
+
+    def __init__(
+        self,
+        quant_config: VllmFractionalQ4Config,
+        *,
+        is_lm_head: bool = False,
+    ) -> None:
+        self.quant_config = quant_config
+        self.group_size = quant_config.group_size
+        self.is_lm_head = is_lm_head
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        del input_size, output_size, params_dtype
+        vocab_per_partition = sum(output_partition_sizes)
+        num_groups = input_size_per_partition // self.group_size
+
+        weight_packed = Parameter(
+            torch.empty(
+                vocab_per_partition,
+                input_size_per_partition // 2,
+                dtype=torch.uint8,
+            ),
+            requires_grad=False,
+        )
+        set_weight_attrs(weight_packed, {"input_dim": 1, "output_dim": 0})
+        set_weight_attrs(weight_packed, extra_weight_attrs)
+
+        weight_scale = Parameter(
+            torch.empty(vocab_per_partition, num_groups, dtype=torch.float16),
+            requires_grad=False,
+        )
+        set_weight_attrs(weight_scale, {"input_dim": 1, "output_dim": 0})
+        set_weight_attrs(weight_scale, extra_weight_attrs)
+
+        weight_offset = Parameter(
+            torch.empty(vocab_per_partition, num_groups, dtype=torch.float16),
+            requires_grad=False,
+        )
+        set_weight_attrs(weight_offset, {"input_dim": 1, "output_dim": 0})
+        set_weight_attrs(weight_offset, extra_weight_attrs)
+
+        layer.register_parameter("weight_packed", weight_packed)
+        layer.register_parameter("weight_scale", weight_scale)
+        layer.register_parameter("weight_offset", weight_offset)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if self.is_lm_head:
+            # Prepare for W4A8 Pallas matmul (same layout as linear).
+            w_signed_u8 = fresh_buffer(
+                _repack_uint4_to_signed_int4_u8(layer.weight_packed.data)
+            )
+            w_scale_k, w_zp_k = _prepare_scales_and_zp(
+                layer.weight_scale.data, layer.weight_offset.data
+            )
+            replace_parameter(
+                layer, "weight_packed", Parameter(w_signed_u8, requires_grad=False)
+            )
+            replace_parameter(
+                layer, "weight_scale", Parameter(w_scale_k, requires_grad=False)
+            )
+            replace_parameter(
+                layer, "weight_offset", Parameter(w_zp_k, requires_grad=False)
+            )
+        else:
+            # Keep [V, K/2] uint8 (unsigned q) + [V, G] bf16 scale & zp_scaled
+            # for ultra-fast row gather + dequant in embedding().
+            w_scale_bf16 = fresh_buffer(layer.weight_scale.data.to(torch.bfloat16))
+            w_offset_bf16 = fresh_buffer(layer.weight_offset.data.to(torch.bfloat16))
+            replace_parameter(
+                layer, "weight_scale", Parameter(w_scale_bf16, requires_grad=False)
+            )
+            replace_parameter(
+                layer, "weight_offset", Parameter(w_offset_bf16, requires_grad=False)
+            )
+        if layer.weight_packed.device.type == "tpu":
+            synchronize_tensors(
+                [layer.weight_packed, layer.weight_scale, layer.weight_offset]
+            )
+
+    def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
+        packed_rows = F.embedding(input_, layer.weight_packed)  # [..., K/2] uint8
+        scale_rows = F.embedding(input_, layer.weight_scale)  # [..., G] bf16
+        offset_rows = F.embedding(input_, layer.weight_offset)  # [..., G] bf16
+
+        q_even = (packed_rows & 0x0F).to(torch.float32)
+        q_odd = (packed_rows >> 4).to(torch.float32)
+        q = torch.stack([q_even, q_odd], dim=-1).reshape(
+            *packed_rows.shape[:-1], -1, self.group_size
+        )
+        out = (q + offset_rows.to(torch.float32).unsqueeze(-1)) * scale_rows.to(
+            torch.float32
+        ).unsqueeze(-1)
+        return out.reshape(*packed_rows.shape[:-1], -1).to(torch.bfloat16)
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        out = fractional_q4_linear(
+            x,
+            layer.weight_packed,
+            layer.weight_scale,
+            layer.weight_offset,
+            quantize_activation=True,
+        )
+        if bias is not None:
+            out = out + bias
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Vision Encoder PTQ method (int4_affine gs=32 + int8_symmetric gs=32)
+# ---------------------------------------------------------------------------
+
+
+class VllmFractionalQ4VisionLinearMethod(LinearMethodBase):
+    """Loads Muse Glimmer 1.5 vision tower PTQ weights and dequantizes to BF16.
+
+    Vision tower uses:
+      - int4_affine (gs=32): q_proj, k_proj, o_proj (proj), c_fc (fc1)
+          weight_packed [N, K/2] uint8, weight_scale [N, K/32] fp16, weight_min [N, K/32] fp16
+      - int8_symmetric (gs=32): v_proj, c_proj (fc2)
+          weight [N, K] int8, weight_scale [N, K/32] fp16
+
+    Because vision_tower's QKVParallelLinear fuses (q, k, v) where q/k are int4
+    and v is int8, this method registers a unified load path that dequantizes
+    each incoming shard cleanly into a BF16 weight matrix at load time.
+    """
+
+    VISION_GROUP_SIZE = 32
+
+    def __init__(self, is_qkv: bool = False, is_int8_only: bool = False) -> None:
+        self.is_qkv = is_qkv
+        self.is_int8_only = is_int8_only
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        del input_size, output_size
+        out_n = sum(output_partition_sizes)
+        gs = self.VISION_GROUP_SIZE
+        num_groups = input_size_per_partition // gs
+        weight_loader = extra_weight_attrs.get("weight_loader")
+
+        # Always register BF16 output weight placeholder (populated in
+        # process_weights_after_loading) or int8 weight for int8-only / v_proj.
+        if self.is_int8_only:
+            w = Parameter(
+                torch.empty(out_n, input_size_per_partition, dtype=torch.int8),
+                requires_grad=False,
+            )
+            set_weight_attrs(w, {"input_dim": 1, "output_dim": 0, "weight_loader": weight_loader})
+            ws = GroupQuantScaleParameter(
+                data=torch.empty(out_n, num_groups, dtype=torch.float16),
+                input_dim=1,
+                output_dim=0,
+                weight_loader=weight_loader,
+            )
+            layer.register_parameter("weight", w)
+            layer.register_parameter("weight_scale", ws)
+        elif not self.is_qkv:
+            wp = PackedvLLMParameter(
+                data=torch.empty(out_n, input_size_per_partition // 2, dtype=torch.uint8),
+                input_dim=1,
+                output_dim=0,
+                packed_dim=1,
+                packed_factor=2,
+                weight_loader=weight_loader,
+            )
+            ws = GroupQuantScaleParameter(
+                data=torch.empty(out_n, num_groups, dtype=torch.float16),
+                input_dim=1,
+                output_dim=0,
+                weight_loader=weight_loader,
+            )
+            wm = GroupQuantScaleParameter(
+                data=torch.empty(out_n, num_groups, dtype=torch.float16),
+                input_dim=1,
+                output_dim=0,
+                weight_loader=weight_loader,
+            )
+            layer.register_parameter("weight_packed", wp)
+            layer.register_parameter("weight_scale", ws)
+            layer.register_parameter("weight_min", wm)
+        else:
+            # Stacked QKV: q/k arrive as weight_packed + weight_scale + weight_min,
+            # v arrives as weight (int8) + weight_scale.
+            wp = PackedvLLMParameter(
+                data=torch.zeros(out_n, input_size_per_partition // 2, dtype=torch.uint8),
+                input_dim=1,
+                output_dim=0,
+                packed_dim=1,
+                packed_factor=2,
+                weight_loader=weight_loader,
+            )
+            w_i8 = Parameter(
+                torch.zeros(out_n, input_size_per_partition, dtype=torch.int8),
+                requires_grad=False,
+            )
+            set_weight_attrs(w_i8, {"input_dim": 1, "output_dim": 0, "weight_loader": weight_loader})
+            ws = GroupQuantScaleParameter(
+                data=torch.zeros(out_n, num_groups, dtype=torch.float16),
+                input_dim=1,
+                output_dim=0,
+                weight_loader=weight_loader,
+            )
+            wm = GroupQuantScaleParameter(
+                data=torch.zeros(out_n, num_groups, dtype=torch.float16),
+                input_dim=1,
+                output_dim=0,
+                weight_loader=weight_loader,
+            )
+            layer.register_parameter("weight_packed", wp)
+            layer.register_parameter("weight", w_i8)
+            layer.register_parameter("weight_scale", ws)
+            layer.register_parameter("weight_min", wm)
+
+        layer._vision_out_sizes = list(output_partition_sizes)
+        layer._vision_params_dtype = params_dtype
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        gs = self.VISION_GROUP_SIZE
+        ws = layer.weight_scale.data.to(torch.float32)  # [N, K/32]
+        n_out, n_groups = ws.shape
+        k = n_groups * gs
+
+        if self.is_int8_only:
+            w_bf16 = (
+                layer.weight.data.to(torch.float32).view(n_out, n_groups, gs)
+                * ws.unsqueeze(-1)
+            ).view(n_out, k).to(torch.bfloat16)
+        elif not self.is_qkv:
+            wp = layer.weight_packed.data
+            q_even = (wp & 0x0F).to(torch.float32)
+            q_odd = (wp >> 4).to(torch.float32)
+            q = torch.stack([q_even, q_odd], dim=-1).view(n_out, n_groups, gs)
+            wm = layer.weight_min.data.to(torch.float32)
+            w_bf16 = (q * ws.unsqueeze(-1) + wm.unsqueeze(-1)).view(n_out, k).to(
+                torch.bfloat16
+            )
+        else:
+            q_sz, k_sz, v_sz = layer._vision_out_sizes
+            qk_sz = q_sz + k_sz
+            wp_qk = layer.weight_packed.data[:qk_sz]
+            q_even = (wp_qk & 0x0F).to(torch.float32)
+            q_odd = (wp_qk >> 4).to(torch.float32)
+            q_qk = torch.stack([q_even, q_odd], dim=-1).view(qk_sz, n_groups, gs)
+            w_qk = (
+                q_qk * ws[:qk_sz].unsqueeze(-1)
+                + layer.weight_min.data[:qk_sz].to(torch.float32).unsqueeze(-1)
+            ).view(qk_sz, k)
+            w_v = (
+                layer.weight.data[qk_sz : qk_sz + v_sz].to(torch.float32).view(v_sz, n_groups, gs)
+                * ws[qk_sz : qk_sz + v_sz].unsqueeze(-1)
+            ).view(v_sz, k)
+            w_bf16 = torch.cat([w_qk, w_v], dim=0).to(torch.bfloat16)
+
+        for attr in ("weight_packed", "weight_scale", "weight_min"):
+            if hasattr(layer, attr):
+                delattr(layer, attr)
+        replace_parameter(
+            layer, "weight", Parameter(fresh_buffer(w_bf16), requires_grad=False)
+        )
+        if layer.weight.device.type == "tpu":
+            synchronize_tensors([layer.weight])
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return F.linear(x, layer.weight, bias)
+
+
+# ---------------------------------------------------------------------------
+# QuantizationConfig
+# ---------------------------------------------------------------------------
+
+
+class VllmFractionalQ4Config(VllmQuantConfig, QuantizationConfig):
+    """TPU QuantizationConfig for Meta's `fractional_q4` (INT4w/INT8a) format."""
+
+    def __init__(
+        self,
+        bits: int = 4,
+        group_size: int = GROUP_SIZE,
+        is_drafter: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__()
+        self.bits = int(bits)
+        self.group_size = int(group_size)
+        self.is_drafter = bool(is_drafter)
+        self.extra_kwargs = kwargs
+
+    @classmethod
+    def get_name(cls) -> str:
+        return FRACTIONAL_Q4_NAME
+
+    @classmethod
+    def get_supported_act_dtypes(cls) -> list[torch.dtype]:
+        return [torch.bfloat16, torch.float16]
+
+    @classmethod
+    def get_min_capability(cls) -> int:
+        return 0
+
+    @classmethod
+    def get_config_filenames(cls) -> list[str]:
+        return ["packed_quant_config.json", "qat_quantization_spec.json"]
+
+    @classmethod
+    def from_config(cls, config: dict[str, Any]) -> VllmFractionalQ4Config:
+        bits = int(cls.get_from_keys_or(config, ["bits"], 4))
+        group_size = int(cls.get_from_keys_or(config, ["group_size"], GROUP_SIZE))
+        # Distinguish target vs drafter (target config includes vision_encoder).
+        is_drafter = "vision_encoder" not in config
+        return cls(bits=bits, group_size=group_size, is_drafter=is_drafter)
+
+    def get_scaled_act_names(self) -> list[str]:
+        return []
+
+    def get_quant_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> QuantizeMethodBase | None:
+        if any(s in prefix for s in _UNQUANTIZED_SUBSTRINGS):
+            if isinstance(layer, LinearBase):
+                return UnquantizedLinearMethod()
+            return None
+
+        # Vision tower layers (mixed int4_affine + int8_symmetric PTQ).
+        if "vision_encoder." in prefix or "vision_tower." in prefix:
+            if isinstance(layer, LinearBase):
+                if prefix.endswith(".qkv_proj"):
+                    return VllmFractionalQ4VisionLinearMethod(is_qkv=True)
+                if prefix.endswith(".c_proj") or prefix.endswith(".fc2") or prefix.endswith(".v_proj"):
+                    return VllmFractionalQ4VisionLinearMethod(is_int8_only=True)
+                return VllmFractionalQ4VisionLinearMethod()
+            return None
+
+        if isinstance(layer, ParallelLMHead):
+            return VllmFractionalQ4EmbeddingMethod(self, is_lm_head=True)
+
+        if isinstance(layer, VocabParallelEmbedding):
+            return VllmFractionalQ4EmbeddingMethod(self, is_lm_head=False)
+
+        if isinstance(layer, LinearBase):
+            # Drafter defaults to W4A16 (per Meta QAT spec), overridable via env.
+            drafter_w4a8 = os.environ.get("VLLM_TPU_FQ4_DRAFTER_W4A8", "0") == "1"
+            target_w4a16 = os.environ.get("VLLM_TPU_FQ4_W4A16", "0") == "1"
+            is_drafter_layer = (
+                self.is_drafter
+                or prefix == "fc"
+                or prefix.endswith(".fc")
+            )
+            quantize_act = (
+                drafter_w4a8 if is_drafter_layer else (not target_w4a16)
+            )
+            return VllmFractionalQ4LinearMethod(
+                self,
+                self.get_linear_config(layer),
+                quantize_activation=quantize_act,
+            )
+
+        return None
