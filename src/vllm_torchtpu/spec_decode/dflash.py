@@ -348,6 +348,7 @@ class DFlashProposer:
         )
 
         self._load_draft_model()
+        self._maybe_build_fused_fq4_context_kv()
 
         all_attn_layers = get_layers_from_vllm_config(
             self.vllm_config, AttentionLayerBase
@@ -465,6 +466,72 @@ class DFlashProposer:
         tp = self.vllm_config.parallel_config.tensor_parallel_size
         kv_heads = self.speculative_config.draft_model_config.get_total_num_kv_heads()
         return max(1, tp // kv_heads)
+
+    def _maybe_build_fused_fq4_context_kv(self) -> None:
+        """Fuse the K/V rows of quantized fractional_q4 draft qkv_proj layers.
+
+        When the drafter uses fractional_q4, upstream leaves _fused_kv_weight
+        as None. Because fractional_q4 quantizes along K with per-row scales,
+        slicing rows [q_size : q_size + 2 * kv_size] from each draft layer's
+        packed qkv_proj and concatenating along N is exact, eliminates Q
+        computation on context tokens (~3x less traffic), and runs all L
+        draft layers' context KV projections in a single Pallas W4A16 GEMM.
+        """
+        if self.draft_model is None or not hasattr(self.draft_model, "model"):
+            return
+        self_model = self.draft_model.model
+        if getattr(self_model, "_fused_kv_weight", None) is not None:
+            return
+        layers = getattr(self_model, "layers", None)
+        if not layers:
+            return
+        projs = []
+        q_sizes = []
+        for layer in layers:
+            sa = getattr(layer, "self_attn", None)
+            proj = getattr(sa, "qkv_proj", None) if sa is not None else None
+            if (
+                proj is None
+                or not hasattr(proj, "weight_packed")
+                or not hasattr(proj, "weight_scale")
+                or not hasattr(proj, "weight_zp_scaled")
+            ):
+                return
+            projs.append(proj)
+            q_sizes.append(int(sa.q_size))
+
+        packed_slices = []
+        scale_slices = []
+        zp_slices = []
+        for proj, q_sz in zip(projs, q_sizes, strict=True):
+            # weight_packed: [N_qkv, K/2]; weight_scale/zp: [G, 1, N_qkv]
+            packed_slices.append(proj.weight_packed.data[q_sz:])
+            scale_slices.append(proj.weight_scale.data[:, :, q_sz:])
+            zp_slices.append(proj.weight_zp_scaled.data[:, :, q_sz:])
+
+        self_model._fused_fq4_kv_packed_u8 = torch.cat(
+            packed_slices, dim=0
+        ).contiguous()
+        self_model._fused_fq4_kv_scale = torch.cat(scale_slices, dim=2).contiguous()
+        self_model._fused_fq4_kv_zp_scaled = torch.cat(zp_slices, dim=2).contiguous()
+        self_model._fused_fq4_kv_quantize_act = bool(
+            getattr(getattr(projs[0], "quant_method", None), "quantize_activation", False)
+        )
+        synchronize_tensors(
+            [
+                self_model._fused_fq4_kv_packed_u8,
+                self_model._fused_fq4_kv_scale,
+                self_model._fused_fq4_kv_zp_scaled,
+            ]
+        )
+        logger.info(
+            "Fused %d fractional_q4 draft context KV projections into a single "
+            "[%d, %d] packed W4 GEMM (quantize_act=%s).",
+            len(projs),
+            self_model._fused_fq4_kv_packed_u8.shape[0],
+            self_model._fused_fq4_kv_packed_u8.shape[1] * 2,
+            self_model._fused_fq4_kv_quantize_act,
+        )
 
     def _load_draft_model(self) -> None:
         logger.info("Loading DFlash draft model...")
@@ -1048,7 +1115,7 @@ class DFlashProposer:
         # matching what the runner hands the real update.
         target_hidden = self.vllm_config.model_config.get_hidden_size()
         assert self.draft_model is not None
-        dtype = self.draft_model.model.embed_tokens.weight.dtype
+        dtype = self.vllm_config.model_config.dtype
         dummy_hidden = [
             torch.zeros((num_tokens, target_hidden), dtype=dtype, device=runner.device)
             for _ in self._target_layer_ids
@@ -1323,9 +1390,30 @@ class DFlashProposer:
 
         # Project target_hidden to K and V dims for all draft layers
         # all_kv_flat shape: [num_ctx, L * 2 * nkv * hd]
-        all_kv_flat = F.linear(
-            target_hidden, self_model._fused_kv_weight, self_model._fused_kv_bias
-        )
+        if getattr(self_model, "_fused_kv_weight", None) is not None:
+            all_kv_flat = F.linear(
+                target_hidden, self_model._fused_kv_weight, self_model._fused_kv_bias
+            )
+        elif getattr(self_model, "_fused_fq4_kv_packed_u8", None) is not None:
+            from vllm_torchtpu.layers.adapter.quantization.fractional_q4 import (
+                fractional_q4_linear,
+            )
+
+            all_kv_flat = fractional_q4_linear(
+                target_hidden,
+                self_model._fused_fq4_kv_packed_u8,
+                self_model._fused_fq4_kv_scale,
+                self_model._fused_fq4_kv_zp_scaled,
+                quantize_activation=self_model._fused_fq4_kv_quantize_act,
+            )
+        else:
+            kv_chunks = []
+            for layer in self_model.layers:
+                qkv_out = layer.self_attn.qkv_proj(target_hidden)
+                if isinstance(qkv_out, tuple):
+                    qkv_out = qkv_out[0]
+                kv_chunks.append(qkv_out[:, layer.self_attn.q_size :])
+            all_kv_flat = torch.cat(kv_chunks, dim=-1)
 
         num_ctx = all_kv_flat.shape[0]
         L = len(self_model.layers)

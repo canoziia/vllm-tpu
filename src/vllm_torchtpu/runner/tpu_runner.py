@@ -3567,7 +3567,9 @@ class TPUModelRunner(GPUModelRunner):
     def _record_draft_confidences(self) -> None:
         """Hand this step's proposal confidences to adaptive verification."""
         manager = self._adaptive_verification
-        assert manager is not None and isinstance(self.drafter, DSparkProposer)
+        assert manager is not None and isinstance(
+            self.drafter, (DSparkProposer, DFlash2Proposer)
+        )
         confidences = self.drafter.take_draft_confidences()
         if confidences is None:
             return
@@ -6727,7 +6729,12 @@ class TPUModelRunner(GPUModelRunner):
             self._is_async_drafter
             and combined_selected_tokens
             and not self._is_dspark_pd_producer
+            and not getattr(scheduler_output, "skip_drafts", False)
         ):
+            if isinstance(self.drafter, DFlash2Proposer):
+                self.drafter.configure_step_controls(
+                    getattr(scheduler_output, "spec_control_overrides", None)
+                )
             if is_spec_step:
                 with self._stage_timing.stage("draft_propose"):
                     eagle3_drafts = self.spec_decode_manager.propose_draft_token_ids(
@@ -7161,7 +7168,7 @@ class TPUModelRunner(GPUModelRunner):
             # shared op rejects them with RuntimeProgramInputMismatch while
             # precompiling the draft buckets.
             self._relayout_tables(getattr(self.drafter, "draft_model", None))
-            if isinstance(self.drafter, DSparkProposer) and (
+            if isinstance(self.drafter, (DSparkProposer, DFlash2Proposer)) and (
                 self.drafter.use_confidence_head
             ):
                 from vllm.distributed import (

@@ -11,23 +11,47 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Model-agnostic greedy DFlash2 proposer for TPU.
+"""Model-agnostic greedy DFlash2 proposer for TPU with runtime Tree-DFlash2
+and adaptive-verification confidence support.
 
 Follows upstream's ``DFlash2Speculator`` draft step
 (``vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py``):
 run the drafter backbone, compute top-k candidates per mask slot, score
-transition edges with the candidate selector, and walk one candidate per
-slot. Everything else (context K/V, input layout, buckets, precompile, DP
-lockstep, async) is inherited from ``DFlashProposer``.
+transition edges with the candidate selector, and walk either:
+  - linear greedy chain (default, zero extra overhead), or
+  - beam-expanded Tree-DFlash2 draft tree when toggled at runtime via
+    ``vllm_xargs={"tree_dflash2": True, "tree_size": 16..64}`` or env
+    ``VLLM_TPU_TREE_DFLASH2=1``.
+
+Everything else (context K/V, input layout, buckets, precompile, DP lockstep,
+async) is inherited from ``DFlashProposer``.
 """
 
 from __future__ import annotations
+
+import os
+from typing import Any
 
 import torch
 from vllm.config import VllmConfig
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+from vllm_torchtpu.spec_decode.dspark import DraftConfidences
+from vllm_torchtpu.spec_decode.dflash2_layers import (
+    CandidateSelector as TpuCandidateSelector,
+)
+from vllm_torchtpu.spec_decode.dflash2_layers import (
+    DFlashGroupedConv as TpuDFlashGroupedConv,
+)
+from vllm_torchtpu.spec_decode.tree_dflash2 import (
+    DraftTreeBatch,
+    build_dflash2_tree,
+    verify_dflash2_tree_greedy,
+)
+
+logger = init_logger(__name__)
 
 
 def selector_walk(
@@ -47,18 +71,59 @@ def selector_walk(
     Returns:
         Draft token IDs ``[R, N]`` in ``candidate_ids.dtype``.
     """
+    draft_ids, _ = selector_walk_with_confidence(edges, candidate_ids)
+    return draft_ids
+
+
+def selector_walk_with_confidence(
+    edges: torch.Tensor,
+    candidate_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Greedy walk returning both ``draft_ids [R, N]`` and per-step softmax
+    confidence ``conf [R, N]`` in ``(0, 1]`` for AdaptiveVerificationManager.
+    """
     num_reqs, num_steps, top_k = candidate_ids.shape
     assert edges.shape == (num_reqs, num_steps, top_k, top_k), edges.shape
-    # Mirrors upstream's FP32 load in _selector_walk_kernel.
-    edges = edges.float()
+    edges_f32 = edges.float()
     previous = torch.zeros(num_reqs, 1, 1, dtype=torch.long, device=edges.device)
     tokens = []
+    confs = []
     for step in range(num_steps):
-        row = edges[:, step].gather(1, previous.expand(-1, 1, top_k)).squeeze(1)
-        index = row.argmax(dim=-1, keepdim=True)
+        row = edges_f32[:, step].gather(1, previous.expand(-1, 1, top_k)).squeeze(1)
+        probs = torch.softmax(row, dim=-1)
+        conf, index = probs.max(dim=-1, keepdim=True)
         tokens.append(candidate_ids[:, step].gather(1, index))
+        confs.append(conf)
         previous = index[:, :, None]
-    return torch.cat(tokens, dim=1)
+    return torch.cat(tokens, dim=1), torch.cat(confs, dim=1)
+
+
+def _upgrade_dflash2_layers_for_tpu(draft_model: torch.nn.Module) -> None:
+    """Replace upstream @support_torch_compile CandidateSelector and
+    DFlashGroupedConv with TPU's @ignore_torch_compile / FP32-exact subclasses
+    (zero-copy parameter sharing) so DFlash2Proposer._dflash_forward_and_sample
+    compiles as one single XLA graph without nested torch.compile breaks.
+    """
+    inner = getattr(draft_model, "model", None)
+    if inner is None:
+        return
+    selector = getattr(inner, "candidate_selector", None)
+    if selector is not None and not isinstance(selector, TpuCandidateSelector):
+        selector.__class__ = TpuCandidateSelector
+        logger.info("Upgraded DFlash2 CandidateSelector to TPU @ignore_torch_compile impl.")
+
+    upgraded_convs = 0
+    for layer in getattr(inner, "layers", ()):
+        for attr in ("attention_conv", "mlp_conv"):
+            conv = getattr(layer, attr, None)
+            if conv is not None and not isinstance(conv, TpuDFlashGroupedConv):
+                conv.__class__ = TpuDFlashGroupedConv
+                upgraded_convs += 1
+    if upgraded_convs:
+        logger.info(
+            "Upgraded %d DFlash2 DFlashGroupedConv modules to TPU FP32-exact impl.",
+            upgraded_convs,
+        )
 
 
 class DFlash2Proposer(DFlashProposer):
@@ -74,16 +139,62 @@ class DFlash2Proposer(DFlashProposer):
                 f"(draft_sample_method='greedy'), got {spec.draft_sample_method!r}; "
                 "set draft_sample_method='greedy'."
             )
-        if spec.enable_adaptive_verification:
-            # TODO(#3602): support adaptive verification for DFlash2.
-            raise NotImplementedError(
-                "DFlash2 on TPU does not support enable_adaptive_verification=True; "
-                "disable enable_adaptive_verification."
-            )
+        self._default_tree_enabled = os.environ.get("VLLM_TPU_TREE_DFLASH2", "0") == "1"
+        self._default_tree_size = int(os.environ.get("VLLM_TPU_TREE_SIZE", "16"))
+        self._step_tree_enabled: bool = self._default_tree_enabled
+        self._step_tree_size: int = self._default_tree_size
+        self.use_confidence_head: bool = bool(spec.enable_adaptive_verification)
+        self._draft_confidences: DraftConfidences | None = None
+        self._last_draft_trees: list[DraftTreeBatch] | None = None
+
+    def configure_step_controls(
+        self, spec_control_overrides: dict[str, dict[str, Any]] | None
+    ) -> None:
+        """Apply per-step runtime controls from SchedulerOutput (tree_dflash2, tree_size)."""
+        if not spec_control_overrides:
+            self._step_tree_enabled = self._default_tree_enabled
+            self._step_tree_size = self._default_tree_size
+            return
+        any_tree = any(
+            bool(ctrl.get("tree_dflash2", self._default_tree_enabled))
+            for ctrl in spec_control_overrides.values()
+        )
+        max_tree_size = max(
+            (
+                int(ctrl.get("tree_size", self._default_tree_size))
+                for ctrl in spec_control_overrides.values()
+            ),
+            default=self._default_tree_size,
+        )
+        self._step_tree_enabled = any_tree
+        self._step_tree_size = max(2, min(64, max_tree_size))
+
+    def take_draft_confidences(self) -> DraftConfidences | None:
+        """Consume the latest per-chunk draft confidences ``DraftConfidences``."""
+        confs, self._draft_confidences = self._draft_confidences, None
+        return confs
+
+    def take_draft_trees(self) -> list[DraftTreeBatch] | None:
+        """Consume the latest per-chunk Tree-DFlash2 draft trees."""
+        trees = self._last_draft_trees
+        self._last_draft_trees = None
+        return trees
+
+    def _observe_draft_aux(
+        self, aux: torch.Tensor, chunk_index: int, chunk
+    ) -> None:
+        if not self.use_confidence_head:
+            return
+        if chunk_index == 0:
+            self._draft_confidences = DraftConfidences([], [])
+        assert self._draft_confidences is not None
+        self._draft_confidences.chunks.append(aux)
+        self._draft_confidences.spans.append((chunk.start_index, chunk.num_reqs))
 
     def load_model(self, target_model) -> None:
         super().load_model(target_model)
         assert self.draft_model is not None
+        _upgrade_dflash2_layers_for_tpu(self.draft_model)
         for attr in ("compute_candidates", "candidate_head_hbm_bytes"):
             if not hasattr(self.draft_model, attr):
                 raise RuntimeError(
@@ -171,5 +282,95 @@ class DFlash2Proposer(DFlashProposer):
         edges = self.draft_model.model.candidate_selector(
             candidate_ids, unary_logits, mask_hidden, anchor_ids
         )
-        draft_ids = selector_walk(edges, candidate_ids)
-        return draft_ids, hidden
+        draft_ids, confidences = selector_walk_with_confidence(edges, candidate_ids)
+        return draft_ids, confidences
+
+    @tpu_compile
+    def _dflash_forward_tree(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        block_size: int,
+        tree_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compiled XLA graph for Tree-DFlash2 drafting.
+
+        Returns:
+            ``(tree_token_ids [R, T], parent_idx [R, T], depth [R, T],
+            ancestor_mask [R, T, T], linear_conf [R, N])``.
+        """
+        assert self.draft_model is not None
+        hidden = self.draft_model.model(input_ids=input_ids, positions=positions)
+        padded_num_reqs = hidden.shape[0] // block_size
+        num_block_tokens = padded_num_reqs * block_size
+        blocks = hidden[:num_block_tokens].view(padded_num_reqs, block_size, -1)
+        mask_hidden = blocks[:, 1:]
+        candidate_ids, unary_logits = self.draft_model.compute_candidates(
+            mask_hidden.flatten(0, 1)
+        )
+        candidate_ids = candidate_ids.view(padded_num_reqs, block_size - 1, -1)
+        unary_logits = unary_logits.view_as(candidate_ids)
+        anchor_ids = input_ids[:num_block_tokens].view(padded_num_reqs, block_size)[
+            :, 0
+        ]
+        edges = self.draft_model.model.candidate_selector(
+            candidate_ids, unary_logits, mask_hidden, anchor_ids
+        )
+        _, confidences = selector_walk_with_confidence(edges, candidate_ids)
+        tree = build_dflash2_tree(
+            edges=edges,
+            candidate_ids=candidate_ids,
+            anchor_ids=anchor_ids,
+            tree_size=tree_size,
+        )
+        return (
+            tree.token_ids,
+            tree.parent_idx,
+            tree.depth,
+            tree.ancestor_mask,
+            confidences,
+        )
+
+    def _draft_forward(
+        self,
+        forward_context,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        chunk,
+        warmup: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Dispatch to compiled linear DFlash2 or Tree-DFlash2 draft graph."""
+        if not warmup and self._step_tree_enabled:
+            with forward_context():
+                tree_tokens, parent_idx, depth, ancestor_mask, confs = (
+                    self._dflash_forward_tree(
+                        input_ids, positions, self.block_size, self._step_tree_size
+                    )
+                )
+            tree = DraftTreeBatch(
+                token_ids=tree_tokens,
+                parent_idx=parent_idx,
+                depth=depth,
+                ancestor_mask=ancestor_mask,
+            )
+            if self._last_draft_trees is None:
+                self._last_draft_trees = []
+            self._last_draft_trees.append(tree)
+            # Return the first K non-anchor draft tokens to satisfy the
+            # scheduler's [R, K] draft token contract; the full tree topology
+            # is attached via self._last_draft_trees.
+            k = self.block_size - 1
+            return tree_tokens[:, 1 : 1 + k], confs
+
+        self._last_draft_trees = None
+        return super()._draft_forward(
+            forward_context, input_ids, positions, chunk, warmup=warmup
+        )
+
+    @staticmethod
+    def verify_tree_greedy(
+        tree: DraftTreeBatch,
+        target_argmax: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Exact greedy tree verification on TPU."""
+        return verify_dflash2_tree_greedy(tree, target_argmax)
