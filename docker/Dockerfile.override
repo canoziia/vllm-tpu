@@ -1,0 +1,42 @@
+# syntax=docker/dockerfile:1.4
+# Dockerfile.override for vllm-torchtpu.
+# Fast delta layer installing override wheels on top of the prebuilt base image.
+
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE} AS override-variant
+
+ARG OVERRIDE_PACKAGE
+ARG OVERRIDE_VERSION
+ARG TORCH_TPU_VERSION
+ARG TPU_SYNC_TORCH_VERSION
+ARG REGISTRY_URL="https://us-python.pkg.dev/ml-oss-artifacts-transient/torch-tpu-virtual-registry/simple"
+
+RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=secret,id=gcloud_token \
+    set -eu; \
+    TOKEN=""; \
+    if [ -f /run/secrets/gcloud_token ]; then TOKEN="$(cat /run/secrets/gcloud_token)"; fi; \
+    EXTRA_INDEX="${REGISTRY_URL}"; \
+    if [ -n "${TOKEN}" ]; then \
+      export UV_INDEX_TORCH_TPU_REGISTRY_USERNAME=oauth2accesstoken; \
+      export UV_INDEX_TORCH_TPU_REGISTRY_PASSWORD="${TOKEN}"; \
+      EXTRA_INDEX="https://oauth2accesstoken:${TOKEN}@${REGISTRY_URL#https://}"; \
+    fi; \
+    set --; \
+    if [ -n "${OVERRIDE_PACKAGE:-}" ] && [ -n "${OVERRIDE_VERSION:-}" ]; then \
+      set -- "$@" "${OVERRIDE_PACKAGE}==${OVERRIDE_VERSION}"; \
+    fi; \
+    if [ -n "${TORCH_TPU_VERSION:-}" ]; then \
+      set -- "$@" "torch-tpu==${TORCH_TPU_VERSION}"; \
+    fi; \
+    if [ -n "${TPU_SYNC_TORCH_VERSION:-}" ]; then \
+      set -- "$@" "tpu-sync-torch==${TPU_SYNC_TORCH_VERSION}"; \
+    fi; \
+    if [ $# -eq 0 ]; then \
+      echo "No override packages specified" >&2; \
+      exit 1; \
+    fi; \
+    uv pip install --system --force-reinstall --no-deps \
+      --extra-index-url "${EXTRA_INDEX}" \
+      --extra-index-url https://pypi.org/simple \
+      "$@"
