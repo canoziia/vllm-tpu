@@ -154,18 +154,24 @@ def _grouped_conv(
     if hidden_states.is_cuda:
         return dflash2_grouped_conv(hidden_states, delta, base, block_size, group_size)
 
-    blocks = hidden_states.unflatten(-1, (num_groups, group_size))
-    coefficients = base.view(1, taps, num_groups, group_size) + delta.unsqueeze(-1)
-    output = coefficients[:, 0] * blocks
-    position = torch.arange(hidden_states.shape[0], device=hidden_states.device)
-    if block_size & (block_size - 1) == 0:
-        position = position & (block_size - 1)
-    else:
-        position = position % block_size
-    for tap in range(1, taps):
-        shifted = F.pad(blocks[:-tap], (0, 0, 0, 0, tap, 0))
-        output += coefficients[:, tap] * shifted * (position >= tap).view(-1, 1, 1)
-    return output.flatten(-2)
+    # FP32 accumulation + torch.where masking matches _dflash2_grouped_conv_kernel
+    # and traces cleanly on TPU XLA.
+    x_fp32 = hidden_states.unflatten(-1, (num_groups, group_size)).float()
+    base_fp32 = base.unflatten(-1, (num_groups, group_size)).float()
+    delta_fp32 = delta.float().unsqueeze(-1)
+    acc = (base_fp32[0] + delta_fp32[:, 0]) * x_fp32
+    if taps > 1:
+        position = torch.arange(hidden_states.shape[0], device=hidden_states.device)
+        if block_size & (block_size - 1) == 0:
+            position = position & (block_size - 1)
+        else:
+            position = position % block_size
+        for tap in range(1, taps):
+            valid = (position >= tap)[:, None, None]
+            coeff = base_fp32[tap] + delta_fp32[:, tap]
+            shifted = F.pad(x_fp32, (0, 0, 0, 0, tap, 0))[:-tap]
+            acc = torch.where(valid, acc + coeff * shifted, acc)
+    return acc.flatten(-2).to(hidden_states.dtype)
 
 
 class DFlashGroupedConv(nn.Module):
@@ -449,8 +455,9 @@ def _score_edges_reference(
     # A request still in chunked prefill anchors on its next prompt token, which
     # can lie past the draft vocabulary (an audio placeholder, say). Its draft is
     # discarded, so only keep the codebook lookup in range.
-    anchor_token_ids = anchor_token_ids.clamp(0, predecessor_table.shape[0] - 1)
-    successors = successor_table[candidate_ids]
+    anchor_token_ids = anchor_token_ids.clamp(0, predecessor_table.shape[0] - 1).to(
+        candidate_ids.dtype
+    )
     predecessor_ids = torch.cat(
         (
             anchor_token_ids[:, None, None].expand(-1, 1, top_k),
@@ -458,10 +465,14 @@ def _score_edges_reference(
         ),
         dim=1,
     )
-    predecessors = predecessor_table[predecessor_ids]
-    return unary_logits.float()[:, :, None] + torch.einsum(
-        "blpr,blcr->blpc", predecessors * hidden[:, :, None], successors
+    weighted = (
+        (predecessor_table[predecessor_ids].float() * hidden.float()[:, :, None])
+        .to(successor_table.dtype)
+        .float()
     )
+    successors = successor_table[candidate_ids].float()
+    edges = weighted @ successors.transpose(-1, -2)
+    return unary_logits.float()[:, :, None] + edges
 
 
 @support_torch_compile
@@ -570,3 +581,10 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         return self.candidate_logits_processor.get_top_k_tokens(
             self.lm_head, hidden_states, self.model.candidate_selector.top_k
         )
+
+    def candidate_head_hbm_bytes(self, drafts: int, head_bytes: int) -> int:
+        """Peak transient HBM bytes of compute_candidates (logits + top-k)."""
+        vocab = self.lm_head.num_embeddings_per_partition
+        int32_bytes = torch.int32.itemsize
+        # Logits buffer + top-k sort workspace (value + index per vocab entry).
+        return drafts * vocab * (2 * head_bytes + 2 * int32_bytes)
