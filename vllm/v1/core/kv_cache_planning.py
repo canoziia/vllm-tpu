@@ -3,6 +3,7 @@
 """KV cache planning: grouping, sizing, and memory-fit logic."""
 
 import math
+import os
 from collections import defaultdict
 from collections.abc import Sequence
 from copy import copy
@@ -921,6 +922,59 @@ def _ensure_min_page_size(
     return scaled, common_page
 
 
+def _use_decoupled_swa_pools(vllm_config: VllmConfig) -> bool:
+    """Whether to give Global and Sliding-Window attention groups independent
+    BlockPools so bounded SWA windows do not tax Global KV per-token cost."""
+    return (
+        os.environ.get("VLLM_TPU_DECOUPLED_SWA_POOL", "0") == "1"
+        and not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
+        and vllm_config.kv_transfer_config is None
+        and vllm_config.parallel_config.pipeline_parallel_size == 1
+        and vllm_config.attention_config.hisparse_config is None
+    )
+
+
+def _get_decoupled_swa_kv_cache_groups(
+    layer_configs: dict[str, KVCacheLayerConfig],
+) -> list[KVCacheGroup] | None:
+    """Group pure-attention hybrid layers by exact attention bucket (no padding
+    layers, no cross-group page unification) for independent per-group pools."""
+    if not layer_configs:
+        return None
+    if not all(isinstance(lc.spec, AttentionSpec) for lc in layer_configs.values()):
+        return None
+    buckets = [list(bucket) for bucket in _bucket_layers(layer_configs)]
+    has_full = any(
+        issubclass(layer_configs[b[0]].manager_cls, FullAttentionManager)
+        for b in buckets
+    )
+    has_swa = any(
+        issubclass(layer_configs[b[0]].manager_cls, SlidingWindowManager)
+        for b in buckets
+    )
+    if not (has_full and has_swa):
+        return None
+    if any(
+        not issubclass(
+            layer_configs[b[0]].manager_cls,
+            (FullAttentionManager, SlidingWindowManager),
+        )
+        for b in buckets
+    ):
+        return None
+
+    def _bucket_sort_key(names: list[str]) -> tuple[int, int]:
+        is_full = issubclass(layer_configs[names[0]].manager_cls, FullAttentionManager)
+        is_draft = all(layer_configs[n].is_draft for n in names)
+        return (0 if is_full else 1, 1 if is_draft else 0)
+
+    buckets.sort(key=_bucket_sort_key)
+    return [
+        KVCacheGroup.from_layers({name: layer_configs[name] for name in names})
+        for names in buckets
+    ]
+
+
 def get_kv_cache_groups(
     vllm_config: VllmConfig,
     layer_configs: dict[str, KVCacheLayerConfig],
@@ -950,6 +1004,11 @@ def get_kv_cache_groups(
         # full attention, or all layers are sliding window attention with the
         # same window size). Put all layers into one group.
         return [KVCacheGroup.from_layers(layer_configs)]
+
+    if _use_decoupled_swa_pools(vllm_config):
+        decoupled_groups = _get_decoupled_swa_kv_cache_groups(layer_configs)
+        if decoupled_groups is not None:
+            return decoupled_groups
     # Hidden-state layers use their own block table and must not be absorbed
     # into a compatible attention bucket.
     hidden_specs = {
@@ -1345,6 +1404,150 @@ def plan_kv_cache(
         [group.for_layers(layers) for group in global_kv_cache_groups]
         for layers in stage_layers
     ]
+    is_decoupled = (
+        _use_decoupled_swa_pools(vllm_config)
+        and len(stage_layers) == 1
+        and len(global_kv_cache_groups) > 1
+        and any(
+            issubclass(g.manager_cls, FullAttentionManager)
+            for g in global_kv_cache_groups
+        )
+        and any(
+            issubclass(g.manager_cls, SlidingWindowManager)
+            for g in global_kv_cache_groups
+        )
+        and all(
+            issubclass(g.manager_cls, (FullAttentionManager, SlidingWindowManager))
+            for g in global_kv_cache_groups
+        )
+    )
+    if is_decoupled:
+        groups = groups_per_stage[0]
+        avail_mem = min(available_memory)
+        group_bpb = [
+            sum(
+                _get_layer_block_stride(spec)
+                for spec in group.kv_cache_specs.values()
+            )
+            for group in groups
+        ]
+        full_gids = [
+            i
+            for i, g in enumerate(groups)
+            if issubclass(g.manager_cls, FullAttentionManager)
+        ]
+        swa_gids = [
+            i
+            for i, g in enumerate(groups)
+            if issubclass(g.manager_cls, SlidingWindowManager)
+        ]
+        global_bpb = sum(group_bpb[i] for i in full_gids)
+        min_swa_blocks = {
+            i: groups[i].max_allocated_blocks_per_request(vllm_config) + 2
+            for i in swa_gids
+        }
+        swa_blocks: dict[int, int] = {}
+        for i in swa_gids:
+            is_draft_group = all(
+                layer_configs[0][n].is_draft for n in groups[i].layer_names
+            )
+            env_name = (
+                "VLLM_TPU_DRAFT_SWA_POOL_BLOCKS"
+                if is_draft_group
+                else "VLLM_TPU_SWA_POOL_BLOCKS"
+            )
+            default_blocks = 208 if is_draft_group else 224
+            target = int(os.environ.get(env_name, str(default_blocks)))
+            swa_blocks[i] = max(target, min_swa_blocks[i])
+        swa_mem = sum(swa_blocks[i] * group_bpb[i] for i in swa_gids)
+        if avail_mem - swa_mem < 2 * global_bpb:
+            swa_blocks = dict(min_swa_blocks)
+            swa_mem = sum(swa_blocks[i] * group_bpb[i] for i in swa_gids)
+        global_mem = avail_mem - swa_mem
+        override = vllm_config.cache_config.num_gpu_blocks_override
+        n_global = (
+            int(override)
+            if override is not None
+            else int(global_mem // global_bpb)
+        )
+        if n_global <= 1:
+            raise ValueError(
+                f"Insufficient KV cache memory for decoupled Global pool: "
+                f"avail={format_gib(avail_mem)} GiB, swa={format_gib(swa_mem)} GiB, "
+                f"global_bpb={global_bpb} B"
+            )
+        group_num_blocks = [
+            n_global if i in full_gids else swa_blocks[i]
+            for i in range(len(groups))
+        ]
+        total_alloc = sum(
+            nb * bpb for nb, bpb in zip(group_num_blocks, group_bpb, strict=True)
+        )
+        global_block_size = groups[full_gids[0]].block_size
+        logger.info(
+            "Decoupled HMA KV pools: group_num_blocks=%s, "
+            "group_bytes_per_block=%s (global=%d B/tok, allocated=%.2f / %.2f GiB)",
+            group_num_blocks,
+            group_bpb,
+            global_bpb // global_block_size,
+            total_alloc / (1024**3),
+            avail_mem / (1024**3),
+        )
+        kv_cache_tensors = []
+        byte_offset = 0
+        for group, g_blocks in zip(groups, group_num_blocks, strict=True):
+            for spec, layer_names in _group_layers_by_spec(group).items():
+                block_stride = _get_layer_block_stride(spec)
+                layer_stride = g_blocks * block_stride
+                size = len(layer_names) * layer_stride
+                kv_cache_tensors.append(
+                    KVCacheTensor(
+                        size=size,
+                        layers=layer_names,
+                        layer_stride=layer_stride,
+                        block_stride=block_stride,
+                        offset=byte_offset,
+                    )
+                )
+                byte_offset += size
+        stage_config = KVCacheConfig(
+            num_blocks=n_global,
+            kv_cache_tensors=kv_cache_tensors,
+            kv_cache_groups=groups,
+            group_num_blocks=list(group_num_blocks),
+        )
+        scheduler_config = KVCacheConfig(
+            num_blocks=n_global,
+            kv_cache_tensors=[],
+            kv_cache_groups=list(global_kv_cache_groups),
+            group_num_blocks=list(group_num_blocks),
+        )
+        cache_config = vllm_config.cache_config
+        kv_tp_replicas = kv_cache_groups_tp_replicas(
+            global_kv_cache_groups,
+            parallel_config.tensor_parallel_size,
+            parallel_config.decode_context_parallel_size,
+        )
+        global_groups = tuple(global_kv_cache_groups)
+        pipeline_stages = (
+            KVCacheStage(bytes_per_block=global_bpb, layers=stage_layers[0]),
+        )
+        needs_zeroing = (
+            stage_config.has_mamba_layers
+            or stage_config.has_mixed_precision_kv_cache
+        )
+        for config in (scheduler_config, stage_config):
+            config.prefix_cache_retention_interval = (
+                cache_config.prefix_cache_retention_interval
+            )
+            config.kv_cache_layout = cache_config.kv_cache_layout
+            config.kv_tp_replicas = kv_tp_replicas
+            config.global_kv_cache_groups = global_groups
+            config.pipeline_stages = pipeline_stages
+            config.needs_kv_cache_zeroing = needs_zeroing
+        worker_configs = [copy(stage_config) for _ in range(workers_per_stage)]
+        return scheduler_config, worker_configs
+
     bytes_per_block = [
         _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
         for groups in groups_per_stage

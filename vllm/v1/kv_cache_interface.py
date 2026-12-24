@@ -997,6 +997,10 @@ class KVCacheConfig:
     hisparse_shared_host_pool: bool = False
     """Whether local TP ranks share one physical HiSparse host pool."""
 
+    group_num_blocks: list[int] | None = None
+    """Optional per-group block pool capacities when KV cache groups use
+    independent block pools (e.g. decoupled Global INT8 vs bounded SWA pools)."""
+
     kv_tp_replicas: int = 1
     """Consecutive TP ranks holding identical KV for every layer (1: none)."""
 

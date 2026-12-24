@@ -303,6 +303,20 @@ class KVCacheManager:
         """Return blocks `request` still needs to hold its full sequence plus
         `num_extra_tokens`, within max_model_len."""
         full_num_tokens = min(request.num_tokens, self.max_model_len)
+        if len(self.coordinator.block_pools) > 1:
+            by_pool = self.coordinator.get_num_blocks_to_allocate_per_pool(
+                request_id=request.request_id,
+                num_tokens=min(full_num_tokens + num_extra_tokens, self.max_model_len),
+                new_computed_blocks=self.empty_kv_cache_blocks.blocks,
+                num_encoder_tokens=0,
+                total_computed_tokens=request.num_computed_tokens,
+                num_local_computed_tokens=request.num_computed_tokens,
+                num_tokens_main_model=full_num_tokens,
+                apply_admission_cap=True,
+                prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
+                num_prompt_tokens=request.num_prompt_tokens,
+            )
+            return by_pool.get(self.block_pool, 0)
         return self.coordinator.get_num_blocks_to_allocate(
             request_id=request.request_id,
             num_tokens=min(full_num_tokens + num_extra_tokens, self.max_model_len),
@@ -323,7 +337,8 @@ class KVCacheManager:
 
     def has_cached_block(self, block_hash: BlockHash, group_id: int) -> bool:
         """Return whether `block_hash` is currently prefix-cached in `group_id`."""
-        return self.block_pool.get_cached_block(block_hash, [group_id]) is not None
+        pool = self.coordinator.single_type_managers[group_id].block_pool
+        return pool.get_cached_block(block_hash, [group_id]) is not None
 
     def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
         """Get (and reset) the prefix cache stats.
@@ -692,31 +707,53 @@ class KVCacheManager:
             request.shared_prefix_boundary,
         )
 
+        multi_pool = len(self.coordinator.block_pools) > 1
         full_sequence_shortfall = 0
         if full_sequence_must_fit:
             # First check whether the full request sequence fits.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
 
-            num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
-                request_id=request.request_id,
-                num_tokens=min(
-                    full_num_tokens + num_decode_step_tokens, self.max_model_len
-                ),
-                new_computed_blocks=new_computed_block_list,
-                num_encoder_tokens=num_encoder_tokens,
-                total_computed_tokens=total_computed_tokens,
-                num_local_computed_tokens=num_local_computed_tokens,
-                num_tokens_main_model=full_num_tokens,
-                apply_admission_cap=True,
-                prefill_end=prefill_end,
-                num_prompt_tokens=request.num_prompt_tokens,
-            )
-            required_blocks = num_blocks_to_allocate + watermark_blocks
-            full_sequence_shortfall = required_blocks - (
-                self.block_pool.get_num_free_blocks() - reserved_blocks
-            )
-            if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
-                return None
+            if multi_pool:
+                need_by_pool = self.coordinator.get_num_blocks_to_allocate_per_pool(
+                    request_id=request.request_id,
+                    num_tokens=min(
+                        full_num_tokens + num_decode_step_tokens, self.max_model_len
+                    ),
+                    new_computed_blocks=new_computed_block_list,
+                    num_encoder_tokens=num_encoder_tokens,
+                    total_computed_tokens=total_computed_tokens,
+                    num_local_computed_tokens=num_local_computed_tokens,
+                    num_tokens_main_model=full_num_tokens,
+                    apply_admission_cap=True,
+                    prefill_end=prefill_end,
+                    num_prompt_tokens=request.num_prompt_tokens,
+                )
+                for pool, need in need_by_pool.items():
+                    wm = watermark_blocks if pool is self.block_pool else 0
+                    res = reserved_blocks if pool is self.block_pool else 0
+                    if need + wm > pool.get_num_free_blocks() - res:
+                        return None
+            else:
+                num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
+                    request_id=request.request_id,
+                    num_tokens=min(
+                        full_num_tokens + num_decode_step_tokens, self.max_model_len
+                    ),
+                    new_computed_blocks=new_computed_block_list,
+                    num_encoder_tokens=num_encoder_tokens,
+                    total_computed_tokens=total_computed_tokens,
+                    num_local_computed_tokens=num_local_computed_tokens,
+                    num_tokens_main_model=full_num_tokens,
+                    apply_admission_cap=True,
+                    prefill_end=prefill_end,
+                    num_prompt_tokens=request.num_prompt_tokens,
+                )
+                required_blocks = num_blocks_to_allocate + watermark_blocks
+                full_sequence_shortfall = required_blocks - (
+                    self.block_pool.get_num_free_blocks() - reserved_blocks
+                )
+                if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
+                    return None
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
         num_tokens_need_slot = min(
@@ -738,38 +775,58 @@ class KVCacheManager:
             num_prompt_tokens=request.num_prompt_tokens,
         )
 
-        num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
-            request_id=request.request_id,
-            num_tokens=num_tokens_need_slot,
-            new_computed_blocks=new_computed_block_list,
-            num_encoder_tokens=num_encoder_tokens,
-            total_computed_tokens=num_local_computed_tokens
-            + num_external_computed_tokens,
-            num_local_computed_tokens=num_local_computed_tokens,
-            num_tokens_main_model=num_tokens_main_model,
-            prefill_end=prefill_end,
-            num_prompt_tokens=request.num_prompt_tokens,
-            reachable_boundaries=boundaries,
-        )
-
-        # Keep `reserved_blocks` free for other in-flight sequences, and an
-        # additional watermark of headroom for waiting/preempted admissions.
-        available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
-        required_blocks = num_blocks_to_allocate + watermark_blocks
-        deficit = required_blocks - available_blocks
-        if full_sequence_shortfall > 0:
-            deficit = max(deficit, full_sequence_shortfall)
-        # Blocks taken by the hook could evict this request's untouched hits.
-        if deficit > 0 and (
-            self.reclaim_blocks is None
-            or any(new_computed_block_list)
-            or not self.reclaim_blocks(
-                request.request_id,
-                deficit,
-                available_blocks - watermark_blocks,
+        if multi_pool:
+            need_by_pool = self.coordinator.get_num_blocks_to_allocate_per_pool(
+                request_id=request.request_id,
+                num_tokens=num_tokens_need_slot,
+                new_computed_blocks=new_computed_block_list,
+                num_encoder_tokens=num_encoder_tokens,
+                total_computed_tokens=num_local_computed_tokens
+                + num_external_computed_tokens,
+                num_local_computed_tokens=num_local_computed_tokens,
+                num_tokens_main_model=num_tokens_main_model,
+                prefill_end=prefill_end,
+                num_prompt_tokens=request.num_prompt_tokens,
+                reachable_boundaries=boundaries,
             )
-        ):
-            return None
+            for pool, need in need_by_pool.items():
+                wm = watermark_blocks if pool is self.block_pool else 0
+                res = reserved_blocks if pool is self.block_pool else 0
+                if need + wm > pool.get_num_free_blocks() - res:
+                    return None
+        else:
+            num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
+                request_id=request.request_id,
+                num_tokens=num_tokens_need_slot,
+                new_computed_blocks=new_computed_block_list,
+                num_encoder_tokens=num_encoder_tokens,
+                total_computed_tokens=num_local_computed_tokens
+                + num_external_computed_tokens,
+                num_local_computed_tokens=num_local_computed_tokens,
+                num_tokens_main_model=num_tokens_main_model,
+                prefill_end=prefill_end,
+                num_prompt_tokens=request.num_prompt_tokens,
+                reachable_boundaries=boundaries,
+            )
+
+            # Keep `reserved_blocks` free for other in-flight sequences, and an
+            # additional watermark of headroom for waiting/preempted admissions.
+            available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
+            required_blocks = num_blocks_to_allocate + watermark_blocks
+            deficit = required_blocks - available_blocks
+            if full_sequence_shortfall > 0:
+                deficit = max(deficit, full_sequence_shortfall)
+            # Blocks taken by the hook could evict this request's untouched hits.
+            if deficit > 0 and (
+                self.reclaim_blocks is None
+                or any(new_computed_block_list)
+                or not self.reclaim_blocks(
+                    request.request_id,
+                    deficit,
+                    available_blocks - watermark_blocks,
+                )
+            ):
+                return None
 
         if (
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks

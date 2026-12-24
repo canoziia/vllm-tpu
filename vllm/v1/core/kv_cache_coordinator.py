@@ -129,21 +129,43 @@ class KVCacheCoordinator(ABC):
             self.retention_interval, self.scheduler_block_size, kv_cache_config
         )
 
-        self.block_pool = BlockPool(
-            num_gpu_blocks=kv_cache_config.num_blocks,
-            enable_caching=enable_caching,
-            hash_block_size=hash_block_size,
-            enable_kv_cache_events=enable_kv_cache_events,
-            metrics_collector=metrics_collector,
-            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
-        )
+        if kv_cache_config.group_num_blocks is not None:
+            assert len(kv_cache_config.group_num_blocks) == len(
+                kv_cache_config.kv_cache_groups
+            )
+            self.block_pools = tuple(
+                BlockPool(
+                    num_gpu_blocks=group_blocks,
+                    enable_caching=enable_caching,
+                    hash_block_size=hash_block_size,
+                    enable_kv_cache_events=enable_kv_cache_events,
+                    metrics_collector=metrics_collector if i == 0 else None,
+                    num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+                )
+                for i, group_blocks in enumerate(kv_cache_config.group_num_blocks)
+            )
+            self.block_pool = self.block_pools[0]
+        else:
+            self.block_pool = BlockPool(
+                num_gpu_blocks=kv_cache_config.num_blocks,
+                enable_caching=enable_caching,
+                hash_block_size=hash_block_size,
+                enable_kv_cache_events=enable_kv_cache_events,
+                metrics_collector=metrics_collector,
+                num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+            )
+            self.block_pools = (self.block_pool,)
 
         self.single_type_managers = tuple(
             create_single_type_manager(
                 kv_cache_group,
                 max_in_flight_tokens=max_in_flight_tokens,
                 max_model_len=max_model_len,
-                block_pool=self.block_pool,
+                block_pool=(
+                    self.block_pools[i]
+                    if len(self.block_pools) > 1
+                    else self.block_pool
+                ),
                 enable_caching=enable_caching,
                 kv_cache_group_id=i,
                 dcp_world_size=dcp_world_size,
@@ -246,6 +268,65 @@ class KVCacheCoordinator(ABC):
                     ),
                 )
         return num_blocks_to_allocate
+
+    def get_num_blocks_to_allocate_per_pool(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_encoder_tokens: int,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+        prefill_end: int = 0,
+        num_prompt_tokens: int | None = None,
+        reachable_boundaries: Sequence[int] = (),
+    ) -> dict[BlockPool, int]:
+        """Like `get_num_blocks_to_allocate`, grouped by each manager's pool."""
+        by_pool: dict[BlockPool, int] = {pool: 0 for pool in self.block_pools}
+        for i, manager in enumerate(self.single_type_managers):
+            if isinstance(manager, CrossAttentionManager):
+                need = manager.get_num_blocks_to_allocate(
+                    request_id,
+                    num_encoder_tokens,
+                    [],
+                    0,
+                    0,
+                    num_encoder_tokens,
+                    apply_admission_cap=apply_admission_cap,
+                )
+            elif isinstance(manager, MambaManager):
+                need = manager.get_num_blocks_to_allocate(
+                    request_id,
+                    num_tokens,
+                    new_computed_blocks[i],
+                    total_computed_tokens,
+                    num_local_computed_tokens,
+                    num_tokens_main_model,
+                    apply_admission_cap=apply_admission_cap,
+                    prefill_end=prefill_end,
+                    num_prompt_tokens=num_prompt_tokens,
+                    retention_interval=self.retention_interval,
+                )
+            else:
+                need = manager.get_num_blocks_to_allocate(
+                    request_id,
+                    num_tokens,
+                    new_computed_blocks[i],
+                    total_computed_tokens,
+                    num_local_computed_tokens,
+                    num_tokens_main_model,
+                    apply_admission_cap=apply_admission_cap,
+                    prefill_end=prefill_end,
+                    **(
+                        {"reachable_boundaries": reachable_boundaries}
+                        if isinstance(manager, SparseSlidingWindowManager)
+                        else {}
+                    ),
+                )
+            by_pool[manager.block_pool] = by_pool.get(manager.block_pool, 0) + need
+        return by_pool
 
     def allocate_new_computed_blocks(
         self,
@@ -514,7 +595,8 @@ class KVCacheCoordinator(ABC):
 
     def new_step_starts(self) -> None:
         """Notify each pool and manager that a new step is starting."""
-        self.block_pool.new_step_starts()
+        for pool in self.block_pools:
+            pool.new_step_starts()
         for manager in self.single_type_managers:
             manager.new_step_starts()
 
