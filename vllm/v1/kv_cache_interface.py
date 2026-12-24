@@ -852,6 +852,11 @@ class KVCacheGroup:
     def layer_names(self) -> list[str]:
         return list(self.kv_cache_specs)
 
+    @property
+    def kv_cache_spec(self) -> KVCacheSpec:
+        """Compatibility alias returning a representative leaf KVCacheSpec."""
+        return next(iter(self.kv_cache_specs.values()))
+
     def for_layers(self, layers: Container[str]) -> KVCacheGroup:
         """The group holding only those of its layers in `layers`."""
         return replace(

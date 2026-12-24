@@ -57,16 +57,23 @@ def parse_request_spec_control(
     tree_dflash2: bool | None = None
     if "tree_dflash2" in extra_args and extra_args["tree_dflash2"] is not None:
         val = extra_args["tree_dflash2"]
-        if not isinstance(val, bool):
+        if isinstance(val, bool):
+            tree_dflash2 = val
+        elif isinstance(val, int) and val in (0, 1):
+            tree_dflash2 = bool(val)
+        elif isinstance(val, str) and val.lower() in ("true", "false", "1", "0"):
+            tree_dflash2 = val.lower() in ("true", "1")
+        else:
             raise VLLMValidationError(
                 "vllm_xargs.tree_dflash2 must be a boolean",
                 parameter="vllm_xargs.tree_dflash2",
             )
-        tree_dflash2 = val
 
     tree_size: int | None = None
     if "tree_size" in extra_args and extra_args["tree_size"] is not None:
         val = extra_args["tree_size"]
+        if isinstance(val, str) and val.isdigit():
+            val = int(val)
         if type(val) is not int or val < 2 or val > 64:
             raise VLLMValidationError(
                 "vllm_xargs.tree_size must be an integer in [2, 64]",

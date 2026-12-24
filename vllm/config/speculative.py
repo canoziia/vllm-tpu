@@ -2213,6 +2213,14 @@ class SpeculativeConfig:
     def use_dspark(self) -> bool:
         return self.method == "dspark"
 
+    def use_eagle(self) -> bool:
+        """Compatibility helper for vllm-torchtpu."""
+        return self.method in ("eagle", "eagle3", "mtp", "deepseek_mtp", "dflash", "dspark")
+
+    def use_eagle_block_drop(self) -> bool:
+        """Compatibility helper for vllm-torchtpu."""
+        return self.method in ("eagle", "eagle3", "mtp", "deepseek_mtp")
+
     def uses_dynamic_speculative_decoding(self) -> bool:
         return self.num_speculative_tokens_per_batch_size is not None
 

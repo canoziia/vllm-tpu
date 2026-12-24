@@ -46,9 +46,15 @@ class AsyncScheduler(Scheduler):
                 self.num_sampled_tokens_per_step + cur_num_spec_tokens
             )
             request.num_output_placeholder_steps += 1
-            # Add placeholders for the new draft/spec tokens.
+            # Add placeholders for the new draft/spec tokens (respecting per-request
+            # spec_k overrides via verification_draft_limit so spec_k=0/k<K never
+            # schedules unverified placeholder slots).
             # We will update the actual spec token ids in the worker process.
-            request.spec_token_ids = spec_token_placeholders
+            req_spec_limit = getattr(request, "verification_draft_limit", None)
+            if req_spec_limit is not None:
+                request.spec_token_ids = spec_token_placeholders[:req_spec_limit]
+            else:
+                request.spec_token_ids = spec_token_placeholders
 
             # Set the next step index in which this request is eligible to be
             # scheduled for decode (for PP microbatching).

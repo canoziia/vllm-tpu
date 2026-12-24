@@ -590,6 +590,11 @@ class CacheConfig:
             )
         return cache_dtype
 
+    @property
+    def mamba_cache_mode(self) -> str:
+        """Compatibility shim for vllm-torchtpu plugins expecting mamba_cache_mode."""
+        return "align" if self.enable_mamba_shared_prefix_checkpoint else "none"
+
     def get_resolved_kv_cache_layout(self) -> KVCacheLayout:
         if self.kv_cache_layout is None:
             raise ValueError(

@@ -47,6 +47,7 @@ from PIL import Image as PILImage
 from torch import nn
 from transformers import BatchFeature, MuseGlimmerConfig, MuseGlimmerProcessor
 
+from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.config.multimodal import (
     ImageDummyOptions,
@@ -1538,12 +1539,13 @@ _QKVG_MAPPER = WeightsMapper(
 
 
 def _can_pack_output_gate(vllm_config: VllmConfig, prefix: str) -> bool:
+    is_tpu = current_platform.is_tpu() or current_platform.device_type == "tpu"
     if current_platform.is_rocm():
         from vllm.platforms.rocm import on_gfx950
 
         if not on_gfx950():
             return False
-    elif current_platform.is_tpu():
+    elif is_tpu:
         pass
     elif not current_platform.is_cuda():
         return False
@@ -1560,7 +1562,7 @@ def _can_pack_output_gate(vllm_config: VllmConfig, prefix: str) -> bool:
     quant = vllm_config.quant_config
     if quant is None:
         return True
-    if current_platform.is_tpu() and quant.get_name() == "fractional_q4":
+    if is_tpu and quant.get_name() == "fractional_q4":
         return True
     if quant.get_name() != "modelopt_mixed":
         return False
@@ -1820,9 +1822,18 @@ class MuseGlimmerDecoderLayer(nn.Module):
         return residual + post(x), residual
 
 
+@support_torch_compile(
+    dynamic_arg_dims={
+        "input_ids": 0,
+        "positions": -1,
+        "intermediate_tensors": 0,
+        "inputs_embeds": 0,
+    }
+)
 class MuseGlimmerModel(nn.Module, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
+        self.prefix = prefix
         config = _text_config(vllm_config.model_config.hf_config)
         cache_config = vllm_config.cache_config
         quant_config = vllm_config.quant_config
@@ -2023,6 +2034,7 @@ class MuseGlimmerForCausalLM(
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
+        self.prefix = prefix
         config = vllm_config.model_config.hf_config
         text_config = _text_config(config)
         if current_platform.is_rocm() and vllm_config.quant_config is not None:
