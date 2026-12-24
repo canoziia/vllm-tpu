@@ -34,6 +34,7 @@ adapter/projection stack.
 import bisect
 import itertools
 import math
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from functools import cached_property
 from itertools import islice
@@ -128,12 +129,80 @@ from vllm.multimodal.processing import (
     PromptUpdateDetails,
 )
 from vllm.multimodal.processing.processor import HFMultiModalInputs
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.renderers import TokenizeParams
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
+
+logger = init_logger(__name__)
+
+_ModuleCpuState = tuple[
+    list[tuple[nn.Parameter, torch.Tensor]],
+    list[tuple[nn.Module, str, torch.Tensor]],
+]
+
+
+def _snapshot_module_cpu_state(module: nn.Module) -> _ModuleCpuState:
+    """Move a read-only inference module to CPU once and record immutable CPU tensors."""
+    module.to("cpu")
+    params = [(p, p.data.contiguous()) for p in module.parameters()]
+    for p, cpu_t in params:
+        p.data = cpu_t
+    buffers = [
+        (m, name, buf.contiguous())
+        for m in module.modules()
+        for name, buf in m._buffers.items()
+        if buf is not None
+    ]
+    for m, name, cpu_t in buffers:
+        m._buffers[name] = cpu_t
+    return params, buffers
+
+
+def _stage_module_h2d(
+    state: _ModuleCpuState,
+    device: torch.device,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Copy immutable CPU weights/buffers to accelerator without touching module attrs."""
+    params, buffers = state
+    dev_params = [cpu_t.to(device=device, non_blocking=True) for _, cpu_t in params]
+    dev_bufs = [cpu_t.to(device=device, non_blocking=True) for _, _, cpu_t in buffers]
+    return dev_params, dev_bufs
+
+
+def _bind_module_state(
+    state: _ModuleCpuState,
+    staged: tuple[list[torch.Tensor], list[torch.Tensor]],
+) -> None:
+    params, buffers = state
+    dev_params, dev_bufs = staged
+    for (p, _), dev_t in zip(params, dev_params):
+        p.data = dev_t
+    for (m, name, _), dev_t in zip(buffers, dev_bufs):
+        m._buffers[name] = dev_t
+
+
+def _restore_module_cpu(state: _ModuleCpuState) -> None:
+    """Restore original CPU tensor pointers in O(1) with zero D2H copies."""
+    params, buffers = state
+    for p, cpu_t in params:
+        p.data = cpu_t
+    for m, name, cpu_t in buffers:
+        m._buffers[name] = cpu_t
+
+
+def _sync_tpu_tensor(t: torch.Tensor) -> None:
+    if t.device.type != "tpu":
+        return
+    try:
+        from vllm_torchtpu.utils import synchronize_tensors
+
+        synchronize_tensors(t)
+    except Exception:
+        pass
 
 
 def _text_config(config):
@@ -1080,6 +1149,10 @@ class MuseGlimmerVisionEncoder(nn.Module):
         )
         self.ln_post = nn.LayerNorm(hidden_size)
         self._cpu_offloaded: bool = False
+        self._cpu_conv1_state: _ModuleCpuState | None = None
+        self._cpu_ln_pre_state: _ModuleCpuState | None = None
+        self._cpu_block_states: list[_ModuleCpuState] = []
+        self._cpu_ln_post_state: _ModuleCpuState | None = None
 
         expected_output = hidden_size * self.merge_size**2
         if out_hidden_size != expected_output:
@@ -1174,6 +1247,12 @@ class MuseGlimmerVisionEncoder(nn.Module):
 
     def offload_to_cpu(self) -> None:
         self.to("cpu")
+        self._cpu_conv1_state = _snapshot_module_cpu_state(self.conv1_linear)
+        self._cpu_ln_pre_state = _snapshot_module_cpu_state(self.ln_pre)
+        self._cpu_block_states = [
+            _snapshot_module_cpu_state(block) for block in self.transformer
+        ]
+        self._cpu_ln_post_state = _snapshot_module_cpu_state(self.ln_post)
         self._cpu_offloaded = True
 
     def _get_pos_emb(
@@ -1236,6 +1315,7 @@ class MuseGlimmerVisionEncoder(nn.Module):
         self,
         seq_lens: Sequence[int],
         device: torch.device,
+        fixed_cu_len: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         cu_seqlens_np = np.concatenate(
             [
@@ -1243,6 +1323,16 @@ class MuseGlimmerVisionEncoder(nn.Module):
                 np.asarray(seq_lens, dtype=np.int32).cumsum(dtype=np.int32),
             ]
         )
+        if fixed_cu_len is not None and cu_seqlens_np.size < fixed_cu_len:
+            # Repeat the final real boundary so trailing bucket-padding tokens
+            # land in a strictly higher isolated segment ID while keeping a
+            # constant cu_seqlens tensor shape across arbitrary image grids.
+            pad_tail = np.full(
+                fixed_cu_len - cu_seqlens_np.size,
+                cu_seqlens_np[-1],
+                dtype=np.int32,
+            )
+            cu_seqlens_np = np.concatenate([cu_seqlens_np, pad_tail])
         sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
             self.attn_backend,
             cu_seqlens_np,
@@ -1306,6 +1396,7 @@ class MuseGlimmerVisionEncoder(nn.Module):
         has_sparse_layers: bool,
         device: torch.device,
         dtype: torch.dtype,
+        return_cpu: bool = False,
     ) -> torch.Tensor:
         global_seq_lens = [
             grid_height * grid_width for grid_height, grid_width in grids
@@ -1344,6 +1435,227 @@ class MuseGlimmerVisionEncoder(nn.Module):
                 window_orders.append(offset + window_order)
                 sparse_seq_lens.extend(seq_lens)
             offset += grid_height * grid_width
+
+        orig_patches = int(pixel_values.shape[0])
+        use_tpu_buckets = device.type == "tpu"
+        if use_tpu_buckets:
+            t_start = time.perf_counter()
+            # Pad variable-resolution vision grids on CPU into a small fixed set
+            # of static TPU token buckets so arbitrary aspect ratios reuse the
+            # same compiled XLA executables with zero recompiles and flat HBM.
+            vision_buckets = (256, 1024, 2304, 4096, 8192)
+            bucket_patches = next(
+                (b for b in vision_buckets if b >= orig_patches),
+                ((orig_patches + 127) // 128) * 128,
+            )
+            pad_patches = bucket_patches - orig_patches
+            cpu_dev = torch.device("cpu")
+            pv_cpu = pixel_values.to(device=cpu_dev, dtype=dtype)
+            pos_embs_cpu = {
+                grid: self._get_pos_emb(*grid, cpu_dev).to(dtype) for grid in layouts
+            }
+            pos_cpu = torch.cat([pos_embs_cpu[grid] for grid in grids], dim=0)
+            cos_cpu, sin_cpu = self._make_2d_rope(
+                torch.from_numpy(np.concatenate(heights).astype(np.float32)),
+                torch.from_numpy(np.concatenate(widths).astype(np.float32)),
+            )
+            inverse_np = None
+            if has_sparse_layers:
+                window_order = np.concatenate(window_orders)
+                perm_cpu = torch.from_numpy(window_order)
+                inverse_np = np.empty_like(window_order)
+                inverse_np[window_order] = np.arange(len(window_order))
+                pv_cpu = pv_cpu[perm_cpu]
+                pos_cpu = pos_cpu[perm_cpu]
+                cos_cpu = cos_cpu[perm_cpu]
+                sin_cpu = sin_cpu[perm_cpu]
+            if pad_patches > 0:
+                pv_cpu = F.pad(pv_cpu, (0, 0, 0, pad_patches))
+                pos_cpu = F.pad(pos_cpu, (0, 0, 0, pad_patches))
+                cos_cpu = F.pad(cos_cpu, (0, 0, 0, pad_patches))
+                sin_cpu = F.pad(sin_cpu, (0, 0, 0, pad_patches))
+
+            pv_dev = pv_cpu.to(device=device)
+            pos_dev = pos_cpu.to(device=device)
+            rotary_pos_emb_cos = cos_cpu.to(device=device)
+            rotary_pos_emb_sin = sin_cpu.to(device=device)
+            t_prep = time.perf_counter() - t_start
+
+            t_h2d = 0.0
+            t_compute = 0.0
+            t_sync = 0.0
+
+            if self._cpu_offloaded and self._cpu_conv1_state is not None:
+                t0 = time.perf_counter()
+                staged_conv = _stage_module_h2d(self._cpu_conv1_state, device)
+                staged_ln = (
+                    _stage_module_h2d(self._cpu_ln_pre_state, device)
+                    if self._cpu_ln_pre_state is not None
+                    else None
+                )
+                t_h2d += time.perf_counter() - t0
+                t0 = time.perf_counter()
+                _bind_module_state(self._cpu_conv1_state, staged_conv)
+                try:
+                    hidden_states = self.conv1_linear(pv_dev)
+                finally:
+                    _restore_module_cpu(self._cpu_conv1_state)
+                    del staged_conv
+                if self._cpu_ln_pre_state is not None and staged_ln is not None:
+                    _bind_module_state(self._cpu_ln_pre_state, staged_ln)
+                    try:
+                        hidden_states = self.ln_pre(hidden_states + pos_dev)
+                    finally:
+                        _restore_module_cpu(self._cpu_ln_pre_state)
+                        del staged_ln
+                else:
+                    hidden_states = self.ln_pre(hidden_states + pos_dev)
+                t_compute += time.perf_counter() - t0
+            else:
+                t0 = time.perf_counter()
+                hidden_states = self.ln_pre(self.conv1_linear(pv_dev) + pos_dev)
+                t_compute += time.perf_counter() - t0
+
+            hidden_states = hidden_states.unsqueeze(0)
+            fixed_cu_len = 128
+            global_cu_len = (
+                ((max(fixed_cu_len, len(global_seq_lens) + 1) + 63) // 64) * 64
+            )
+            global_attention_metadata = self._get_attention_metadata(
+                global_seq_lens,
+                device,
+                fixed_cu_len=global_cu_len,
+            )
+            sparse_cu_len = (
+                ((max(fixed_cu_len, len(sparse_seq_lens) + 1) + 63) // 64) * 64
+            )
+            sparse_attention_metadata = (
+                self._get_attention_metadata(
+                    sparse_seq_lens,
+                    device,
+                    fixed_cu_len=sparse_cu_len,
+                )
+                if sparse_seq_lens
+                else None
+            )
+            num_blocks = len(self.transformer)
+            use_offload_blocks = (
+                self._cpu_offloaded and len(self._cpu_block_states) == num_blocks
+            )
+            next_staged = None
+            if use_offload_blocks and num_blocks > 0:
+                t0 = time.perf_counter()
+                next_staged = _stage_module_h2d(self._cpu_block_states[0], device)
+                t_h2d += time.perf_counter() - t0
+
+            for idx, (layer_type, block) in enumerate(
+                zip(self.layer_types, self.transformer)
+            ):
+                attention_metadata = (
+                    global_attention_metadata
+                    if layer_type == "full_attention"
+                    else sparse_attention_metadata
+                )
+                if attention_metadata is None:
+                    raise ValueError("MuseGlimmer sparse attention metadata is missing")
+                if use_offload_blocks:
+                    staged = next_staged
+                    assert staged is not None
+                    next_staged = None
+                    _bind_module_state(self._cpu_block_states[idx], staged)
+                    try:
+                        # Double-buffer: kick off next layer H2D while current runs.
+                        if idx + 1 < num_blocks:
+                            t0 = time.perf_counter()
+                            next_staged = _stage_module_h2d(
+                                self._cpu_block_states[idx + 1], device
+                            )
+                            t_h2d += time.perf_counter() - t0
+                        t0 = time.perf_counter()
+                        hidden_states = block(
+                            hidden_states,
+                            rotary_pos_emb_cos,
+                            rotary_pos_emb_sin,
+                            *attention_metadata,
+                        )
+                        t_compute += time.perf_counter() - t0
+                    finally:
+                        _restore_module_cpu(self._cpu_block_states[idx])
+                        del staged
+                    # Periodically fence so transient streamed weights stay bounded
+                    # to ~600 MiB HBM without stalling every single layer.
+                    if (idx + 1) % 8 == 0:
+                        t0 = time.perf_counter()
+                        _sync_tpu_tensor(hidden_states)
+                        t_sync += time.perf_counter() - t0
+                else:
+                    t0 = time.perf_counter()
+                    hidden_states = block(
+                        hidden_states,
+                        rotary_pos_emb_cos,
+                        rotary_pos_emb_sin,
+                        *attention_metadata,
+                    )
+                    t_compute += time.perf_counter() - t0
+
+            hidden_states = hidden_states.squeeze(0)
+            if self._cpu_offloaded and self._cpu_ln_post_state is not None:
+                t0 = time.perf_counter()
+                staged_post = _stage_module_h2d(self._cpu_ln_post_state, device)
+                t_h2d += time.perf_counter() - t0
+                t0 = time.perf_counter()
+                _bind_module_state(self._cpu_ln_post_state, staged_post)
+                try:
+                    hidden_states = self.ln_post(hidden_states)
+                finally:
+                    _restore_module_cpu(self._cpu_ln_post_state)
+                    del staged_post
+                t_compute += time.perf_counter() - t0
+            else:
+                t0 = time.perf_counter()
+                hidden_states = self.ln_post(hidden_states)
+                t_compute += time.perf_counter() - t0
+
+            t0 = time.perf_counter()
+            # Copy full static-bucket tensor D2H first, then drop bucket padding
+            # and finish variable-shape permutation / pixel shuffle on CPU so no
+            # variable-shape slice or pad ops ever trace on TPU.
+            hs_cpu = hidden_states.to(cpu_dev)[:orig_patches]
+            if inverse_np is not None:
+                hs_cpu = hs_cpu[torch.from_numpy(inverse_np)]
+            if pool_factor > 1:
+                hs_cpu, post_grids = self._pool_video_features(
+                    hs_cpu, grids, pool_factor
+                )
+            else:
+                post_grids = list(grids)
+            shuffle_cache: dict[tuple[int, int], np.ndarray] = {}
+            shuffle_orders: list[np.ndarray] = []
+            post_offset = 0
+            for grid_height, grid_width in post_grids:
+                order = shuffle_cache.get((grid_height, grid_width))
+                if order is None:
+                    order = self._get_pixel_shuffle_order(grid_height, grid_width)
+                    shuffle_cache[(grid_height, grid_width)] = order
+                shuffle_orders.append(post_offset + order)
+                post_offset += grid_height * grid_width
+            out_cpu = self._pixel_shuffle_downsample(
+                hs_cpu, torch.from_numpy(np.concatenate(shuffle_orders))
+            )
+            t_post = time.perf_counter() - t0
+            logger.info(
+                "MuseGlimmer vision chunk: patches=%d->%d total=%.3fs "
+                "(prep=%.3f h2d=%.3f compute=%.3f sync=%.3f post=%.3f)",
+                orig_patches,
+                bucket_patches,
+                time.perf_counter() - t_start,
+                t_prep,
+                t_h2d,
+                t_compute,
+                t_sync,
+                t_post,
+            )
+            return out_cpu if return_cpu else out_cpu.to(device=device)
 
         pixel_values = pixel_values.to(device=device, dtype=dtype)
         # Per group: one matmul over the whole call is not bit-identical on all GPUs.
@@ -1473,6 +1785,7 @@ class MuseGlimmerVisionEncoder(nn.Module):
         pixel_values: torch.Tensor,
         grid_thw: torch.Tensor,
         pool_factor: int = 1,
+        return_cpu: bool = False,
     ) -> torch.Tensor:
         device = (
             pixel_values.device
@@ -1480,6 +1793,10 @@ class MuseGlimmerVisionEncoder(nn.Module):
             else self.conv1_linear.weight.device
         )
         dtype = self.conv1_linear.weight.dtype
+        if device.type == "tpu":
+            # Pull pixels to CPU once so multi-chunk video slicing never traces
+            # variable-shape slice ops on TPU.
+            pixel_values = pixel_values.to(device="cpu", dtype=dtype)
         has_sparse_layers = any(
             layer_type != "full_attention" for layer_type in self.layer_types
         )
@@ -1510,6 +1827,7 @@ class MuseGlimmerVisionEncoder(nn.Module):
                         has_sparse_layers,
                         device,
                         dtype,
+                        return_cpu=return_cpu,
                     )
                 )
                 patch_offset += chunk_patches
@@ -1526,6 +1844,7 @@ class MuseGlimmerVisionEncoder(nn.Module):
                     has_sparse_layers,
                     device,
                     dtype,
+                    return_cpu=return_cpu,
                 )
             )
         return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
@@ -2238,8 +2557,12 @@ class MuseGlimmerForCausalLM(
         ):
             return False
         self.vision_encoder.offload_to_cpu()
-        self.vision_adapter.to("cpu")
-        self.vision_projection.to("cpu")
+        self._cpu_vision_adapter_state = _snapshot_module_cpu_state(
+            self.vision_adapter
+        )
+        self._cpu_vision_proj_state = _snapshot_module_cpu_state(
+            self.vision_projection
+        )
         self._vision_cpu_offloaded = True
         gc.collect()
         return True
@@ -2256,17 +2579,53 @@ class MuseGlimmerForCausalLM(
             or self.vision_projection is None
         ):
             raise ValueError("This MuseGlimmer checkpoint has no vision tower")
-        features = self.vision_encoder(pixel_values, grid_thw, pool_factor=pool_factor)
+        dev = (
+            pixel_values.device
+            if self._vision_cpu_offloaded
+            else self.vision_encoder.conv1_linear.weight.device
+        )
+        use_tpu_buckets = dev.type == "tpu"
+        features = self.vision_encoder(
+            pixel_values,
+            grid_thw,
+            pool_factor=pool_factor,
+            return_cpu=use_tpu_buckets,
+        )
+        orig_feat_rows = int(features.shape[0])
+        if use_tpu_buckets:
+            feat_buckets = (64, 256, 576, 1024, 2048)
+            bucket_feat_rows = next(
+                (b for b in feat_buckets if b >= orig_feat_rows),
+                ((orig_feat_rows + 63) // 64) * 64,
+            )
+            pad_feat_rows = bucket_feat_rows - orig_feat_rows
+            if pad_feat_rows > 0:
+                features = F.pad(features, (0, 0, 0, pad_feat_rows))
+            features = features.to(dev)
         if self._vision_cpu_offloaded:
-            dev = features.device
-            self.vision_adapter.to(dev)
-            self.vision_projection.to(dev)
-            try:
-                features = self.vision_adapter(features)
-                features = self.vision_projection(features)
-            finally:
-                self.vision_adapter.to("cpu")
-                self.vision_projection.to("cpu")
+            adapter_state = getattr(self, "_cpu_vision_adapter_state", None)
+            proj_state = getattr(self, "_cpu_vision_proj_state", None)
+            if adapter_state is not None and proj_state is not None:
+                staged_adapter = _stage_module_h2d(adapter_state, dev)
+                staged_proj = _stage_module_h2d(proj_state, dev)
+                _bind_module_state(adapter_state, staged_adapter)
+                _bind_module_state(proj_state, staged_proj)
+                try:
+                    features = self.vision_adapter(features)
+                    features = self.vision_projection(features)
+                finally:
+                    _restore_module_cpu(adapter_state)
+                    _restore_module_cpu(proj_state)
+                    del staged_adapter, staged_proj
+            else:
+                self.vision_adapter.to(dev)
+                self.vision_projection.to(dev)
+                try:
+                    features = self.vision_adapter(features)
+                    features = self.vision_projection(features)
+                finally:
+                    self.vision_adapter.to("cpu")
+                    self.vision_projection.to("cpu")
         else:
             features = self.vision_adapter(features)
             features = self.vision_projection(features)
@@ -2278,7 +2637,13 @@ class MuseGlimmerForCausalLM(
             eps=self.text_config.rms_norm_eps,
         )
         merge_length = (self.vision_encoder.merge_size * pool_factor) ** 2
-        return features.split((grid_thw.prod(-1) // merge_length).tolist())
+        split_sizes = (grid_thw.prod(-1) // merge_length).tolist()
+        if use_tpu_buckets:
+            # Copy full static-bucket tensor D2H, slice and split on CPU, then
+            # transfer each image embedding to TPU with zero variable-shape XLA ops.
+            features_cpu = features.to("cpu")[:orig_feat_rows]
+            return tuple(t.to(dev) for t in features_cpu.split(split_sizes))
+        return features.split(split_sizes)
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
         image_input = self._parse_and_validate_image_input(**kwargs)
