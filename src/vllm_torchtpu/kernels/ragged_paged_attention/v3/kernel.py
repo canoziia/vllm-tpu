@@ -1630,16 +1630,19 @@ def get_default_block_sizes(
     )
     if jnp.issubdtype(kv_dtype, jnp.integer):
         # Unpacking int8 -> bf16 in registers increases working set 2x; cap
-        # decode bkv_sz/bkv_csz to 2048 so VMEM stays comfortably < 32 MiB on v6e.
+        # decode bkv_sz/bkv_csz so VMEM stays comfortably < 32 MiB on v6e.
         min_bkv_sz_to_peak = min(min_bkv_sz_to_peak, 2048)
 
     match tpu_version:
         case 5 | 6:
             if case == RpaCase.DECODE:
                 bq_sz = 1
-                bkv_sz = min(min_bkv_sz_to_peak, max_kv)
+                # Cap decode bkv tiles to 512 so SWA and high-concurrency decode
+                # do not execute 16K-wide masked attention per sequence, while
+                # keeping typical short/medium decode contexts in a single tile.
+                bkv_sz = min(min_bkv_sz_to_peak, max_kv, 512)
                 bq_csz = 1
-                bkv_csz = min(min_bkv_sz_to_peak, max_kv)
+                bkv_csz = bkv_sz
             else:
                 bq_sz = min(1024 // num_q_heads_per_kv_head, max_q // 2)
                 bkv_sz = min(1024, max_kv)

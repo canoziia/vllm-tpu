@@ -153,7 +153,7 @@ def fractional_q4_linear(
 ) -> torch.Tensor:
     """Invoke Pallas TPU W4A8/W4A16 fractional_q4 linear.
 
-    w_pack_i8: [G, 128, N_pad] int8 (K-major split-half packed signed int4)
+    w_pack_i8: [G, 128, N_pad] int8 (K-major interleaved packed signed int4)
     w_scale:   [G, N_pad] bf16
     w_zp_scaled: [G, N_pad] bf16
     """
@@ -171,22 +171,25 @@ def _repack_hf_u8_to_kmajor_i8(
     weight_packed: torch.Tensor,
     pad_n_align: int = 128,
 ) -> tuple[torch.Tensor, int]:
-    """Repack HF unsigned uint4 [N, K // 2] uint8 -> K-major split-half [G, 128, N_pad] int8.
+    """Repack HF unsigned uint4 [N, K // 2] uint8 -> K-major interleaved [G, 128, N_pad] int8.
 
-    Low nibble = signed q_s[g, 0:128], high nibble = signed q_s[g, 128:256],
-    where q_s = q - 8 in [-8, 7]. Pads N once at load time to a multiple of
-    `pad_n_align` if needed so forward never copies weights via jnp.pad.
+    Low nibble = signed q_s[g, 2*r], high nibble = signed q_s[g, 2*r + 1],
+    where q_s = q - 8 in [-8, 7]. Because HF already packs (even, odd) nibbles
+    per byte, subtracting 8 from both nibbles is simply `weight_packed ^ 0x88`.
+    This exact interleaved layout feeds `pltpu.bitcast(w_p, jnp.int4)` directly.
+    Pads N once at load time to a multiple of `pad_n_align` if needed.
     """
     n_out, half_k = weight_packed.shape
     k_in = half_k * 2
     n_groups = k_in // GROUP_SIZE
 
-    q_even = (weight_packed & 0x0F).to(torch.int8) - 8
-    q_odd = (weight_packed >> 4).to(torch.int8) - 8
-    q_s = torch.stack([q_even, q_odd], dim=-1).reshape(n_out, n_groups, GROUP_SIZE)
-    lo = q_s[:, :, :128].to(torch.uint8) & 0x0F
-    hi = (q_s[:, :, 128:].to(torch.uint8) & 0x0F) << 4
-    packed_i8 = (lo | hi).view(torch.int8).permute(1, 2, 0).contiguous()  # [G, 128, N]
+    packed_i8 = (
+        torch.bitwise_xor(weight_packed, 0x88)
+        .view(torch.int8)
+        .reshape(n_out, n_groups, GROUP_SIZE // 2)
+        .permute(1, 2, 0)
+        .contiguous()
+    )  # [G, 128, N]
 
     n_pad = ((n_out + pad_n_align - 1) // pad_n_align) * pad_n_align
     if n_pad > n_out:
