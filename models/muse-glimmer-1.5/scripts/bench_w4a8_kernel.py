@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Microbenchmark and verification for Muse Glimmer 1.5 fractional_q4 W4A8/W4A16
-Pallas K-major split-half int8-packed kernels on Google TPU v6e-1.
+Pallas K-major interleaved int8-packed kernels on Google TPU v6e-1.
 
 Measures:
   1. Bit-exactness vs pure JAX FP32 QAT reference (W4A8 and W4A16), including
      end-to-end HF uint8 -> K-major int8 repacking parity.
-  2. Achieved HBM bandwidth (GB/s and % of 1,600 GB/s) on decode shapes (M=1..64).
-  3. Achieved MXU MFU (TOPS/TFLOPS and % of 918 TFLOPS BF16 / 1,836 TOPS INT8)
-     on prefill shapes (M=256..4096).
+  2. Achieved HBM bandwidth (GB/s and % of 1,600 GB/s) on decode shapes (M=1..128).
+  3. Achieved MXU MFU (TOPS and % of 1,836 TOPS INT8 primary)
+     on prefill shapes (M=256..8192).
   4. Projected 52-layer + lm_head decode latency (ms/step) and 5-layer DFlash2
      drafter latency.
 """
@@ -199,7 +199,7 @@ def main():
             print(f"\n--- M = {m} ---")
             print(
                 f"{'Layer':<14} {'Shape (N,K)':<14} {'us':>8} {'GB/s':>8} {'BW%':>6} "
-                f"{'TOPS':>7} {'BF16%':>6} {'I8%':>6} {'relL2':>8} {'cfg'}"
+                f"{'TOPS':>7} {'I8%':>6} {'relL2':>8} {'cfg'}"
             )
             for name, n_out, k_in, count in GLIMMER_DECODER_SHAPES:
                 if name == "lm_head" and m >= 1024:
@@ -212,7 +212,7 @@ def main():
                 print(
                     f"{name:<14} {f'{n_out}x{k_in}':<14} {res.latency_us:8.1f} "
                     f"{res.hbm_bw_gbs:8.1f} {res.hbm_util_pct:5.1f}% "
-                    f"{res.tops:7.1f} {res.bf16_mfu_pct:5.1f}% {res.int8_mfu_pct:5.1f}% "
+                    f"{res.tops:7.1f} {res.int8_mfu_pct:5.1f}% "
                     f"{res.rel_l2_err:8.5f} {res.config}",
                     flush=True,
                 )
@@ -221,8 +221,7 @@ def main():
             print(
                 f"TOTAL 52L{'+lm_head' if m < 1024 else ''} (M={m}): {total_step_us/1000:.2f} ms "
                 f"({1e6/total_step_us:.1f} step/s, agg {agg_bw:.0f} GB/s = {100*agg_bw/V6E_HBM_BW_GBS:.1f}% BW, "
-                f"{agg_tops:.1f} TOPS = {100*agg_tops/V6E_PEAK_BF16_TFLOPS:.1f}% BF16 / "
-                f"{100*agg_tops/V6E_PEAK_INT8_TOPS:.1f}% INT8 MFU)",
+                f"{agg_tops:.1f} TOPS = {100*agg_tops/V6E_PEAK_INT8_TOPS:.1f}% INT8 MFU)",
                 flush=True,
             )
 

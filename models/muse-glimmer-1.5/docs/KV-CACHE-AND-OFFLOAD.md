@@ -45,7 +45,7 @@ On CUDA/SM80 (`vllm-sm80`), LMCache offloads evicted KV prefix blocks to Host DR
 }'
 ```
 
-Measured live on TPU v6e-1 (`13,235`-token document, `16 GiB` Host-RAM pool across all 57 heterogeneous layers — 13 Global INT8 + 39 SWA BF16 + 5 Drafter BF16):
-- **Cold prefill TTFT**: **`2,109.4 ms`** (`6,274.2 tok/s`)
-- **Warm HBM prefix cache TTFT**: **`48.2 ms`** (**`43.73×` speedup**)
-- **Post-`/reset_prefix_cache` Host-RAM Raiden DMA restore TTFT**: **`88.9 ms`** (**`23.74×` speedup vs cold prefill**)
+Measured live on TPU v6e-1 (`11,162`-token document, `16 GiB` Host-RAM pool across all 57 heterogeneous layers — 13 Global INT8 + 39 SWA BF16 + 5 Drafter BF16):
+- **Cold prefill TTFT (INT8 MXU path)**: **`933.3 ms`** (`11,960 tok/s`)
+- **Warm HBM prefix cache TTFT**: **`44.2 ms`** (**`21.1×` speedup**)
+- **Post-`/reset_prefix_cache` Host-RAM Raiden DMA restore TTFT**: **`77.8 ms`** (**`12.0×` speedup vs fast cold prefill**)

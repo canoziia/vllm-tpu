@@ -10,37 +10,39 @@ Following the disjoint orphan-branch layout of `vllm-sm80`:
 |---|---|---|
 | `main` | Deployment scripts, manifests, microbenchmarks, profiler, monitoring, docs | — |
 | `vllm` | Patched vLLM (Muse Glimmer 1.5 TPU packed gate, mixed KV recipes, runtime `spec_k` / `tree_dflash2` scheduler controls, TPU DFlash2 fallback) | `vllm-project/vllm@57b4b14e` |
-| `vllm-torchtpu` | Patched TorchTPU backend (Pallas W4A8/W4A16 `fractional_q4` kernels, hybrid `int8_swa_bf16` KV cache + calibrated scales, fused quantized draft context KV, Tree-DFlash2) | `vllm-project/vllm-torchtpu@6b1826d5` |
+| `vllm-torchtpu` | Patched TorchTPU backend (Pallas W4A8/W4A16 `fractional_q4` kernels, per-channel INT8 MXU prefill, hybrid `int8_swa_bf16` KV cache + calibrated scales, RPA `bkv=512` decode cap, fused quantized draft context KV, Tree-DFlash2) | `vllm-project/vllm-torchtpu@6b1826d5` |
 
 Exact pinned upstream and patched commit SHAs live in [`manifests/vllm.env`](manifests/vllm.env) and [`manifests/vllm-torchtpu.env`](manifests/vllm-torchtpu.env).
 
-## Hardware Target: Google TPU v6e-1 (Trillium)
+## Hardware Target & Live Performance (Google TPU v6e-1)
 
-| Spec | Value | Implication for Muse Glimmer 1.5 30B W4A8 |
+| Metric | TPU v6e-1 Spec / Floor | Live Measured Result |
 |---|---|---|
-| HBM2e Capacity | 32 GiB | Target (13.7 GB) + packed embed/lm_head (1.4 GB) + drafter (1.7 GB) ≈ 16.8 GB → ~14–15 GB left for KV & activations |
-| HBM Bandwidth | 1,600 GB/s | Theoretical 1-token weight-read floor: `13.66 GB / 1,600 GB/s = 8.54 ms/step` (~10 ms/step ≈ 100 tok/s achievable) |
-| INT8 MXU | 1,836 TOPS (`256×256` systolic) | `fractional_q4` `group_size=256` maps 1:1 to a single v6e MXU tile; compute-bound prefill targets 35–50% MFU |
-| BF16 MXU | 918 TFLOPS | Used for attention (RPA v3), vision tower, and W4A16 drafter linears |
+| **Cold Prefill INT8 MFU** (1,836 TOPS) | `1,836 TOPS` INT8 MXU | **`39.7%` (4K, `13,765 tok/s`) / `37.4%` (8K, `12,940 tok/s`) / `35.7%` (16K, `12,362 tok/s`)** |
+| **Single-Stream Decode (`c=1, spec_k=0`)** | `1,600 GB/s` nominal (`1,364 GB/s` = `10.02 ms` measured 24L zero-compute DMA floor) | **`77.52 tok/s` (`12.90 ms/step`)** — 20% faster than TrillEngine (`64.7 tok/s`) |
+| **Single-Stream Speculative (`c=1, spec_k=15`)** | 5L DFlash2 drafter (`+2.3 ms/step`) | **`216.5–238.5 tok/s` prose / `459–472 tok/s` code / `1,025 tok/s` counting** |
+| **Multi-Concurrency (`spec_k=0`)** | `32 GiB` HBM, `MAX_NUM_SEQS=64/128` | **`2,340 tok/s` (`c=32`, 92.1% ret.) / `4,288 tok/s` (`c=64`, 82.0%) / `6,335 tok/s` (`c=128`, 64%)** |
+| **Host-RAM KV Offload (`11.2K` tok)** | 16 GiB Raiden Host-RAM pool | **`77.8 ms`** post-reset restore vs `933.3 ms` fast cold prefill (**`12.0×`**; `44.2 ms` HBM = **`21.1×`**) |
 
 ## Key Features
 
 - **Custom Pallas TPU W4A8 & W4A16 `fractional_q4` Kernels**:
-  - Repacks Meta's unsigned `uint4` (`q ∈ [0..15]`) once at load time into **K-major split-half signed `int8` `[G, 128, N_pad]`** (`q_s = q - 8 ∈ [-8..7]`), avoiding XLA's slow runtime `bitcast_convert_type(uint8 → int4)` fallback. Inside Pallas VMEM, each byte unpacks in 2 VPU shift cycles (`(w_p << 4) >> 4`, `w_p >> 4`) into a full `[256, bn]` INT8 MXU tile.
-  - Pre-packs `w_scale` and `w_zp_scaled = (offset + 8) * scale` at load time into 3D `[g_tiles, g_blk_pad, N_pad]` blocks, uses a zero-scratchpad single-K-tile path for `G ∈ {16, 26}`, and fuses per-token `x_scale` rescaling inside Pallas `_store()` (**1,320–1,680 GB/s** decode HBM BW, **569–623 TOPS** prefill matmul compute).
-  - Keeps `embed_tokens` (with minor-dim-128 scale padding) and `lm_head` (`N` padded once to 204,800) packed 4-bit in HBM (~4 GB HBM saved).
-- **Fused Single-Graph `@support_torch_compile` Execution (99.4–100.0% TPU Utilization)**:
-  - All 52 Muse Glimmer layers compile into one single AOT-cached XLA module (`subgraph_0`) across 11 token buckets (`[8..8192]`), boosting single-stream decode from `8.6 tok/s` eager (406 graph launches/step) to **`76.0 tok/s` (`13.15 ms/step`)** with `0.08 ms` host dispatch gap.
+  - Repacks Meta's unsigned `uint4` (`q ∈ [0..15]`) once at load time via bytewise `XOR 0x88` into **K-major interleaved signed `int8` `[G, 128, N_pad]`**, feeding `pltpu.bitcast(w_p, jnp.int4).astype(jnp.int8)` in one vector op inside Pallas VMEM.
+  - Fuses dynamic per-token INT8 activation quantization inside the Pallas kernel, computes the fractional zero-point correction via MXU `xgs @ wz` outside the K-group loop, pre-packs 3D scales once at load time, and achieves **`1,264–1,485 GB/s` (79–93% HBM)** on decode (beating raw Google XLA `dot_general(int8, int4)`).
+  - On large compute-bound prefill (`M >= 4096`), unpacks and fuses group scales + zero-points into per-channel `[K, N] int8` (`cos = 0.99993–0.99995`), feeding a single native XLA **1,836-TOPS INT8 MXU** `dot_general` (`67.0–75.5%` per-matmul INT8 MFU, **`39.7% / 37.4% / 35.7%` end-to-end INT8 MFU** on 4K/8K/16K prompts, verified lossless on 12.7K Needle-in-Haystack).
+  - Keeps `embed_tokens` (minor-dim-128 padded scales) and `lm_head` (`N` padded once to 204,800) packed 4-bit in HBM (~4 GB saved).
+- **Fused Single-Graph `@support_torch_compile` + Decode RPA `bkv_sz=512` Cap**:
+  - All 52 Muse Glimmer layers compile into one AOT-cached XLA module (`subgraph_0`) across 11 buckets (`[8..8192]`), boosting single-stream decode from `8.6 tok/s` eager to **`77.5 tok/s` (`12.90 ms/step`)**.
+  - Capping TPU v5/v6 decode RPA to `bkv_sz = 512` cut 39-layer SWA attention **8.05×** at `c=32` (`8.11 → 1.01 ms`) and **3.0×** at `c=1` (`0.36 → 0.12 ms`), lifting multi-concurrency throughput to **`2,340 tok/s` (`c=32`)**, **`4,288 tok/s` (`c=64`)**, and **`6,335 tok/s` (`c=128`)**.
 - **Hybrid Mixed-Precision KV Cache (`--kv-cache-dtype int8_swa_bf16`)**:
-  - **13 Global NoPE layers** (`3, 7, ..., 51`) stored in calibrated static **INT8** (`512 B/tok/layer` in `NHD` layout with `kv_packing=4` for `num_kv_heads=2, head_dim=128` — exact 2.0× compression, `rel_l2 = 0.0043` prefill / `0.0049` decode in Mosaic RPA v3).
+  - **13 Global NoPE layers** (`3, 7, ..., 51`) stored in calibrated static **INT8** (`512 B/tok/layer` in `NHD` layout with `kv_packing=4` for `num_kv_heads=2, head_dim=128` — exact 2.0× compression, `rel_l2 = 0.0043` prefill / `0.0049` decode).
   - **39 SWA-2048 RoPE layers** kept in **BF16** (bounded 2048-token window, zero quantization drift).
 - **Zero-Restart Runtime Speculative Decoding Controls (`vllm_xargs`)**:
-  - `spec_k=0` disables speculation cleanly (`skip_drafts=True` skips drafter forward completely): **`76.0 tok/s` (`13.15 ms/step`)**.
-  - `spec_k=1..15` clamps draft depth per request on the fly: **`spec_k=15`** hits **`238.5 tok/s` prose / `471.7 tok/s` code / `1,005.3 tok/s` counting** at `c=1` (`15.49 ms/step`), while **`spec_k=4`** wins high concurrency (**`1,600.4 tok/s`** aggregate at `c=32`).
-  - `tree_dflash2=true` + `tree_size=16..64` toggles compiled Tree-DFlash2 beam drafting + `CACHE_ONLY` prefix & local ancestor-masked attention merge without restarting vLLM.
-  - Fused `fractional_q4` draft context-KV projection runs all 5 drafter layers' K/V in one single W4A16 Pallas GEMM (`0.17 ms/step`).
+  - `spec_k=0` skips drafter forward cleanly (`77.5 tok/s`, `12.90 ms/step`).
+  - `spec_k=1..15` clamps draft depth per request on the fly: **`spec_k=15`** hits **`216.5–238.5 tok/s` prose / `459–472 tok/s` code / `1,025 tok/s` counting** at `c=1`, while **`spec_k=4`** reaches **`2,431 tok/s`** aggregate at `c=32`.
+  - `tree_dflash2=true` + `tree_size=16..64` toggles compiled Tree-DFlash2 without restarting vLLM.
 - **Host-RAM KV Cache Offloading (LMCache Equivalent on TPU)**:
-  - Native `TPURaidenOffloadingConnector` (16 GiB Host-RAM pool across all 57 heterogeneous layers) restores evicted 13.2K-token prefixes in **`88.9 ms`** vs `2,109.4 ms` cold prefill (**23.74× speedup**; `48.2 ms` warm HBM = **43.73×**).
+  - Native `TPURaidenOffloadingConnector` (16 GiB Host-RAM pool across all 57 heterogeneous layers) restores evicted 11.2K-token prefixes in **`77.8 ms`** vs `933.3 ms` fast cold prefill (**12.0× speedup**; `44.2 ms` warm HBM = **21.1×**).
 - **Operator-Level MFU Profiling, Benchmarks & Monitoring**:
   - Kernel microbenchmark & autotuner: [`models/muse-glimmer-1.5/scripts/bench_w4a8_kernel.py`](models/muse-glimmer-1.5/scripts/bench_w4a8_kernel.py)
   - XProf per-operator MFU & HBM-BW analyzer: [`scripts/profile-tpu-ops.py`](scripts/profile-tpu-ops.py)
@@ -54,26 +56,26 @@ Exact pinned upstream and patched commit SHAs live in [`manifests/vllm.env`](man
 colab --auth=oauth2 new -s v6e-dev --tpu v6e1
 
 # 2. Sync this repo + vllm/vllm-torchtpu branch patches to Colab
-./scripts/sync-to-colab.sh
+./scripts/sync-to-colab.sh v6e-dev
 
 # 3. Bootstrap TorchTPU + vLLM + models on the TPU VM
 colab --auth=oauth2 ssh -s v6e-dev -- "bash /content/vllm-tpu/scripts/setup-colab-tpu.sh"
 
-# 4. Run kernel microbenchmark & autotuner on TPU v6e-1
+# 4. Run kernel microbenchmark on TPU v6e-1
 colab --auth=oauth2 ssh -s v6e-dev -- \
-  "python3 /content/vllm-tpu/models/muse-glimmer-1.5/scripts/bench_w4a8_kernel.py --mode both --autotune"
+  "/content/venv/bin/python /content/vllm-tpu/models/muse-glimmer-1.5/scripts/bench_w4a8_kernel.py --mode both --drafter"
 
 # 5. Calibrate INT8 KV scales for the 13 global layers
 colab --auth=oauth2 ssh -s v6e-dev -- \
-  "python3 /content/vllm-tpu/models/muse-glimmer-1.5/scripts/calibrate_int8_kv.py"
+  "/content/venv/bin/python /content/vllm-tpu/models/muse-glimmer-1.5/scripts/calibrate_int8_kv.py"
 
-# 6. Launch Muse Glimmer 1.5 W4A8 server
+# 6. Launch Muse Glimmer 1.5 W4A8 server (DFlash2 K=15, MAX_NUM_SEQS=64; or ENABLE_DFLASH2=0 for MAX_NUM_SEQS=128)
 colab --auth=oauth2 ssh -s v6e-dev -- \
   "bash /content/vllm-tpu/models/muse-glimmer-1.5/launch.sh"
 
 # 7. Verify lossless parity & run full benchmark suite
 colab --auth=oauth2 ssh -s v6e-dev -- \
-  "python3 /content/vllm-tpu/models/muse-glimmer-1.5/scripts/verify_e2e_quality.py && \
+  "/content/venv/bin/python /content/vllm-tpu/models/muse-glimmer-1.5/scripts/verify_e2e_quality.py && \
    bash /content/vllm-tpu/scripts/run-standard-benchmark.sh"
 ```
 

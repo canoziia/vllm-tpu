@@ -35,7 +35,10 @@ Key environment variables supported by [`launch.sh`](launch.sh):
 | `ENABLE_RAIDEN_OFFLOAD` | `1` | Enables `TPURaidenOffloadingConnector` Host-RAM KV cache offloading (adds `--disable-hybrid-kv-cache-manager`) |
 | `OFFLOAD_CPU_BYTES` | `17179869184` | Host RAM capacity in bytes reserved for L1 offloaded KV blocks (default 16 GiB) |
 | `NUM_SPEC_TOKENS` | `15` | Max DFlash2 block draft length (`block_size=16`) |
+| `MAX_NUM_SEQS` | `64` (`ENABLE_DFLASH2=1`) / `128` (`ENABLE_DFLASH2=0`) | Auto-selected to fit 32K context + multimodal + Raiden offload inside 31.25 GiB HBM |
+| `GPU_MEMORY_UTILIZATION` | `0.94` | HBM allocation fraction (`7.81 GiB` KV w/ DFlash2 `MAX_NUM_SEQS=64`; `11+ GiB` w/o DFlash2 `MAX_NUM_SEQS=128`) |
 | `VLLM_TPU_TREE_DFLASH2` | `0` | Global default for Tree-DFlash2 (overridable per request via `vllm_xargs`) |
+| `VLLM_TPU_FQ4_EXACT_PREFILL` | `0` | Force exact per-group Pallas W4A8 on `M >= 4096` prefill instead of the per-channel INT8 MXU path |
 | `VLLM_TPU_FQ4_W4A16` | `0` | Force target linears to W4A16 for A/B debugging against W4A8 |
 
 ## Runtime Per-Request Controls (No Restart Required)

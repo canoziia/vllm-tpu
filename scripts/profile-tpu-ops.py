@@ -28,9 +28,11 @@ GLIMMER_W4A8_WEIGHT_BYTES = GLIMMER_TEXT_PARAMS * 0.5156  # 13.66 GB
 
 def categorize_op(name: str) -> str:
     low = name.lower()
-    if "fractional_q4" in low or "quantized_matmul" in low:
+    if "fractional_q4" in low or "quantized_matmul" in low or "fq4_" in low:
         if "w4a16" in low:
             return "drafter_w4a16_matmul"
+        if "unpack" in low:
+            return "target_w4a8_unpack"
         return "target_w4a8_matmul"
     if "rpa" in low or "paged_attention" in low or "flash_attention" in low:
         return "attention_rpa"
@@ -80,7 +82,7 @@ def analyze_xplane_dir(trace_dir: str, num_steps: int, tokens_per_step: int) -> 
                 continue
             meta_map = {m.id: m.name for m in plane.event_metadata.values()}
             for line in plane.lines:
-                if "XLA Ops" not in line.name and "Step" not in line.name:
+                if line.name != "XLA Ops":
                     continue
                 for ev in line.events:
                     name = meta_map.get(ev.metadata_id, f"op_{ev.metadata_id}")

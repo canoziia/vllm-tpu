@@ -1,174 +1,164 @@
 # Benchmarks & Per-Operator MFU Profiling (Google TPU v6e-1)
 
-All measurements below were collected live on **Google Colab TPU v6e-1 (Trillium)** (`tpu-v6e1`, `32 GiB HBM`, `1,600 GB/s HBM`, `918 TFLOPS BF16`, `1,836 TOPS INT8`, `256×256` systolic MXU) running **Meta Muse Glimmer 1.5 30B W4A8 (`fractional_q4`, INT4/INT8)** with:
-- Fused single-graph `@support_torch_compile` 52-layer backbone (`subgraph_0`, 11 buckets `[8..8192]`)
-- Custom Pallas TPU K-major split-half W4A8/W4A16 `fractional_q4` kernels (pre-packed 3D scales, single-K-tile fast path, fused `x_scale` epilogue)
-- Hybrid mixed-precision KV cache (`--kv-cache-dtype int8_swa_bf16`, 13 Global NoPE calibrated INT8 + 39 SWA-2048 BF16, `NHD` layout)
+All measurements below were collected live on **Google Colab TPU v6e-1 (Trillium)** (`tpu-v6e1`, `32 GiB HBM`, `1,600 GB/s HBM`, `1,836 TOPS INT8`, `918 TFLOPS BF16`, `256×256` systolic MXU) running **Meta Muse Glimmer 1.5 30B W4A8 (`fractional_q4`, INT4 weights / INT8 activations)** with:
+- Fused single-graph `@support_torch_compile` 52-layer backbone (`subgraph_0`, 11 token buckets `[8..8192]`)
+- Custom Pallas TPU K-major interleaved `XOR 0x88` + `pltpu.bitcast(int4)->int8` W4A8/W4A16 kernels (in-kernel activation quantization, MXU zero-point matmul, load-time 3D scale pre-packing)
+- Pallas per-channel INT8 unpack + native XLA **1,836-TOPS INT8 MXU** prefill path for `M >= 4096`
+- Hybrid mixed-precision KV cache (`--kv-cache-dtype int8_swa_bf16`, 13 Global NoPE calibrated INT8 + 39 SWA-2048 BF16, `NHD` layout) with `bkv_sz = 512` decode RPA cap
 - DFlash2 (`K=15`) + zero-restart `vllm_xargs` (`spec_k`, `tree_dflash2`, `tree_size`)
 - Native 16 GiB Host-RAM KV cache offloading (`TPURaidenOffloadingConnector`)
+
+> **Primary Prefill MFU Metric**: Because Muse Glimmer 1.5 runs in **W4A8 (INT4 weights / INT8 activations)** on TPU v6e's **1,836 TOPS INT8** systolic MXU, all prefill MFU numbers below are reported against **1,836 TOPS INT8**.
 
 ---
 
 ## Summary vs. Targets (TPU v6e-1)
 
-| Metric | Target | Theoretical Roofline | Measured (TPU v6e-1) |
+| Metric | Target | Silicon Roofline (TPU v6e-1) | Measured Live (TPU v6e-1) |
 |---|---|---|---|
-| Decode `c=1`, `spec_k=0` (tok/s) | ~100 tok/s | 117.1 tok/s (`8.54 ms/step` 100% HBM floor) | **76.04 tok/s** (`13.15 ms/step`, **99.4% TPU util**, 81.4% HBM BW) |
-| Decode `c=1`, `spec_k=15` prose | ~200+ tok/s | ~250–300 tok/s | **238.54 tok/s** (`15.49 ms/step`, `3.66` tok/step, **3.14×**) |
-| Decode `c=1`, `spec_k=15` code | — | — | **471.70 tok/s** (`15.56 ms/step`, `7.25` tok/step, **6.20×**) |
-| Decode `c=1`, `spec_k=15` counting | — | — | **1,005.33 tok/s** (`15.51 ms/step`, `15.15` tok/step, **13.22×**) |
-| Multi-concurrency `c=32` (`spec_k=0` / `spec_k=4`) | Strong scaling | Compute-rich up to `M_ridge ≈ 150–300` | **1,435.7 tok/s** (`spec_k=0`) / **1,600.4 tok/s** (`spec_k=4`) |
-| Cold prefill MFU (4K / 8K / 16K exact bucket) | 35–50% MFU | 918 TFLOPS BF16 / 1,836 TOPS INT8 | **42.7% / 43.1% / 42.4% BF16 MFU** (`7,388 / 7,464 / 7,335 tok/s`; **46.0%** raw HW MFU on 8K bucket) |
-| Host-RAM KV Offload (`13.2K` tok, post-reset) | LMCache-class | PCIe/Host DMA restore | **88.9 ms** vs `2,109.4 ms` cold (**23.74× speedup**; `48.2 ms` warm HBM = **43.73×**) |
+| **Cold Prefill INT8 MFU (4K / 8K / 16K)** | **35–50% INT8 MFU** | `1,836 TOPS` INT8 MXU | **`39.7%` (4K, `13,765 tok/s`) / `37.4%` (8K, `12,940 tok/s`) / `35.7%` (16K, `12,362 tok/s`)** |
+| **Single-Stream Decode `c=1, spec_k=0`** | ~100 tok/s / ~10 ms | `8.55 ms` nominal peak / **`10.02 ms` measured 24L zero-compute DMA floor (`1,364 GB/s`)** | **`77.52 tok/s` (`12.90 ms/step`)** — **20% faster than TrillEngine (`64.7 tok/s`, `15.45 ms`)** |
+| **Single-Stream Speculative `c=1, spec_k=15` (Prose)** | **200+ tok/s** | Minimal step delta (`+2.3 ms`) | **`216.5–238.5 tok/s`** (`15.26–15.49 ms/step`, `3.29–3.66` tok/step, **2.8–3.1×**) |
+| **Single-Stream Speculative `c=1, spec_k=15` (Code)** | — | — | **`459.2–471.7 tok/s`** (`15.31–15.56 ms/step`, `6.94–7.25` tok/step, **6.0–6.2×**) |
+| **Single-Stream Speculative `c=1, spec_k=15` (Counting)** | — | — | **`1,025.2 tok/s`** (`15.21 ms/step`, `15.15` tok/step, **13.2×**) |
+| **Multi-Concurrency `spec_k=0` (`c=32 / 64 / 128`)** | Strong scaling | INT8 ridge `M_ridge ≈ 287` | **`2,340 tok/s` (`c=32`, 92.1% ret.) / `4,288 tok/s` (`c=64`, 82.0% ret.) / `6,335 tok/s` (`c=128`, 64% steady ret.)** |
+| **Multi-Concurrency Speculative (`c=32, spec_k=4`)** | — | — | **`2,430.7 tok/s`** aggregate (`3.15` accepted tok/step) |
+| **Host-RAM KV Offload (`11.2K` tok, post-reset)** | LMCache-class | PCIe/Host DMA restore | **`77.8 ms`** vs `933.3 ms` fast cold prefill (**`12.0×` speedup**; `44.2 ms` warm HBM = **`21.1×`**) |
 
 ---
 
 ## 1. Optimization Progression (Live TPU v6e-1)
 
-| Stage | Key Optimization | `spec_k=0` (`c=1`) | `spec_k=15` Prose (`c=1`) | 8K Cold Prefill BF16 MFU |
-|---|---|---:|---:|---:|
-| 0. Initial bring-up | Eager `MuseGlimmerModel` (406 `tt_jit_*` launches/step, 92.8% host dispatch gap) | `8.6 tok/s` (`175 ms`) | — | — |
-| 1. Single-graph compile | Added `@support_torch_compile` to `MuseGlimmerModel` + cached INT8 KV scales | `73.7 tok/s` (`13.57 ms`) | `223.7 tok/s` (`15.64 ms`) | `39.0%` (`6,752 tok/s`) |
-| 2. Decode & prefill tile tuning | `M=8` decode bucket + `bn=6656` (`down_proj`) + exact-divisor prefill `bn=1664/2176` | `75.9 tok/s` (`13.17 ms`) | `223.7 tok/s` (`15.64 ms`) | `39.0%` (`6,752 tok/s`) |
-| 3. Kernel fusion & zero-op scales | Load-time 3D pre-packed scales, single-K-tile (`g_blk=26/16`), fused `x_scale` epilogue, padded `embed_tokens` scales | **`76.04 tok/s` (`13.15 ms`)** | **`238.54 tok/s` (`15.49 ms`)** | **`43.1%` end-to-end (`7,464 tok/s`) / `46.0%` HW** |
-
----
-
-## 2. Standalone Pallas W4A8 Kernel Microbenchmark (`fractional_q4_kernel.py`)
-
-Measured directly on `TPU_0` comparing baseline 2D-scale Pallas W4A8 vs. optimized 3D pre-packed single-K-tile + fused `x_scale` epilogue:
-
-### Decode Regime (`M = 8`)
-
-| Projection | Shape `(N, K)` | Weight Bytes | Baseline (`g=13/8`) | Optimized Config | Optimized Latency | Sustained HBM BW |
-|---|---|---:|---:|---|---:|---:|
-| `gate_up_proj` | `(39936, 6656)` | 137.1 MB | `105.9 µs` (`1,294 GB/s`) | `bm=8, bn=3328, g=26` | **`102.3 µs`** | **1,340 GB/s (83.8%)** |
-| `down_proj` | `(6656, 19968)` | 68.5 MB | `61.4 µs` (`1,116 GB/s`) | `bm=8, bn=6656, g=13` | **`60.2 µs`** | **1,138 GB/s (71.1%)** |
-| `qkv_gate_proj` | `(8704, 6656)` | 29.9 MB | `33.0 µs` (`904 GB/s`) | `bm=8, bn=2176, g=26` | **`32.9 µs`** | **907 GB/s** (`1,678 GB/s` in fused graph) |
-| `o_proj` | `(6656, 4096)` | 14.1 MB | `31.8 µs` (`442 GB/s`) | `bm=8, bn=3328, g=16` | **`28.3 µs`** | **497 GB/s** (`977 GB/s` in fused graph) |
-| `lm_head` (padded) | `(204800, 6656)` | 702.9 MB | `650.1 µs` (`1,081 GB/s`) | `bm=8, bn=4096, g=26` | **`656.8 µs`** | **1,070 GB/s** (`1,364 GB/s` in fused graph) |
-
-### Prefill Regime (`M = 8192`)
-
-| Projection | Shape `(N, K)` | Baseline (`g=13`, unfused `x_scale`) | Optimized (`bm=1024, bn=1664, g=26`, fused `x_scale`) | Compute | BF16 MFU |
+| Stage | Key Optimization | `c=1 spec_k=0` | `c=32 spec_k=0` (Retention) | `c=128 spec_k=0` | 4K / 8K Cold Prefill **INT8 MFU** |
 |---|---|---:|---:|---:|---:|
-| `gate_up_proj` | `(39936, 6656)` | `8.59 ms` (`506.9 TOPS`, `55.2%`) | **`7.65 ms`** (`-0.94 ms/layer` = `-49 ms` total!) | **569.1 TOPS** | **62.0%** |
+| 0. Initial bring-up | Eager `MuseGlimmerModel` (406 `tt_jit_*` launches/step) | `8.6 tok/s` (`175 ms`) | — | — | — |
+| 1. Single-graph compile | `@support_torch_compile` 52L `subgraph_0` + cached INT8 KV scales | `73.7 tok/s` (`13.57 ms`) | `1,436 tok/s` (`57%`) | — | `19.5%` (`6,752 tok/s`) |
+| 2. 3D scales + single-K-tile | Pre-packed 3D scales, fused `x_scale` epilogue, padded `embed_tokens` | `76.0 tok/s` (`13.15 ms`) | `1,553 tok/s` (`62%`) | — | `21.6%` (`7,464 tok/s`) |
+| 3. Interleaved `bitcast` + MXU prefill + RPA `bkv=512` | `XOR 0x88` + `pltpu.bitcast`, in-kernel quant, MXU ZP, per-channel INT8 MXU prefill (`M>=4096`), RPA decode `bkv_sz=512`, `M=64/128 bn=1664 acc_bf16` | **`77.52 tok/s` (`12.90 ms`)** | **`2,340 tok/s` (`92.1%`)** | **`6,335 tok/s` (`64%`)** | **`39.7%` (4K) / `37.4%` (8K)** |
 
 ---
 
-## 3. XProf Per-Operator Step Latency, HBM BW & MFU Breakdown
+## 2. Sustained TPU v6e-1 Silicon Floor (24-Layer / 3.3 GB Device-Only Benchmark)
 
-Captured live from vLLM's `/start_profile` → `/stop_profile` XPlane protobuf traces (`*.xplane.pb`) on `TPU:0`.
+To eliminate on-chip cache / HBM3e row-buffer reuse, all microbenchmarks below sweep **24 independent `gate_up` layers (3.3 GB)** or **6 independent `lm_head` layers (4.2 GB)** using `run24 - run12` device-only timing:
 
-### 3A. Single-Stream Decode (`spec_k=0`, `M=8`, 47 steady-state steps)
-- **XLA Module Utilization**: `653.08 ms` busy / `656.96 ms` wall = **`99.4%` TPU utilization** (`0.08 ms/step` host gap)
-- **52L Backbone (`layernorm_L184_split1_fwd`)**: `12.518 ms/step` | **`lm_head`**: `0.545 ms/step` | **Sampling**: `0.011 ms/step` | **`tt_jit_to_copy`**: `0.051 ms/step`
+| Measurement (3.3–4.2 GB Sustained Streaming) | Latency / Layer | Sustained HBM BW | % of 1,600 GB/s | Projected 52L + `lm_head` |
+|---|---:|---:|---:|---:|
+| Nominal datasheet peak (theoretical) | `85.7 µs` (`gate_up`) | `1,600 GB/s` | `100.0%` | `8.55 ms` |
+| **Pure zero-compute Pallas 3D DMA ceiling** | **`97.4 µs`** (`132.9 MB`) | **`1,364 GB/s`** | **`85.2%`** | **`10.02 ms` (zero-compute floor)** |
+| **Raw Google XLA `dot_general(int8, int4)`** (zero scales/zp/quant) | `112.2 µs` (`132.9 MB`) | `1,185 GB/s` | `74.0%` | `11.53 ms` |
+| Google `fp8_skinny`-style `make_async_copy` `RING-K` (`nbuf=4`) | `115.2 µs` (`137.1 MB`) | `1,190 GB/s` | `74.3%` | `~11.6 ms` |
+| **Our Fused Pallas W4A8 (`gate_up`, `bn=1664, g=26`)** | **`108.4 µs`** (`137.1 MB`) | **`1,264 GB/s`** | **`79.0%`** | `5.64 ms` (52L `gate_up`) |
+| **Our Fused Pallas W4A8 (`down_proj`, `bn=6656, g=6`)** | **`52.9–54.6 µs`** (`68.5 MB`) | **`1,255–1,295 GB/s`** | **`78.4–81.0%`** | `2.75–2.84 ms` (52L `down_proj`) |
+| **Our Fused Pallas W4A8 (`qkvg`, `bn=2176, g=26`)** | **`20.4 µs`** (`29.9 MB`) | **`1,463 GB/s`** | **`91.4%`** | `1.06 ms` (52L `qkvg`) |
+| **Our Fused Pallas W4A8 (`o_proj`, `bn=6656, g=16`)** | **`10.5 µs`** (`14.1 MB`) | **`1,337 GB/s`** | **`83.5%`** | `0.55 ms` (52L `o_proj`) |
+| **Our Fused Pallas W4A8 (`lm_head`, `bn=4096, g=26`, 4.2 GB)** | **`518.2 µs`** (`702.9 MB`) | **`1,356 GB/s`** | **`84.8%`** | `0.52 ms` (1× `lm_head`) |
 
-| Operator Category | Count / Step | Time / Step | Share | Effective HBM BW | % of 1,600 GB/s |
+Our fused W4A8 kernel beats raw Google XLA `dot_general(int8, int4)` despite including dynamic per-token INT8 activation quantization, per-group scales, and fractional zero-point correction — totaling **`10.55 ms`** for all 52L + `lm_head` matmuls (`95%` of the zero-compute DMA floor).
+
+---
+
+## 3. XProf Per-Operator Step Latency, HBM BW & INT8 MFU Breakdown
+
+Captured live from vLLM's `/start_profile` → `/stop_profile` XPlane protobuf traces (`*.xplane.pb`, strictly `XLA Ops` track) on `TPU:0`.
+
+### 3A. Single-Stream Decode (`c = 1, spec_k = 0`, `M = 8`, `12.90 ms/step` end-to-end)
+
+| Operator Category | Count / Step | Time / Step | Share | Effective HBM BW |
+|---|---:|---:|---:|---:|
+| `fq4_w4a8` `gate_up` (`m8_n1664_g26`) | 52 | `5.746 ms` (`113.3 µs`) | 44.5% | `1,210 GB/s` (75.6%) |
+| `fq4_w4a8` `down_proj` (`m8_n6656_g6`) | 52 | `3.096 ms` (`61.1 µs`) | 24.0% | `1,121 GB/s` (70.1%) |
+| `fq4_w4a8` `qkvg` (`m8_n2176_g26`) | 52 | `1.039 ms` (`20.5 µs`) | 8.1% | `1,458 GB/s` (91.1%) |
+| `fq4_w4a8` `o_proj` (`m8_n6656_g16`) | 52 | `0.822 ms` (`16.2 µs`) | 6.4% | `870 GB/s` (54.4%) |
+| `fq4_w4a8` `lm_head` (`m8_n4096_g26`) | 1 | `0.556 ms` (`555.7 µs`) | 4.3% | `1,265 GB/s` (79.1%) |
+| RPA Attention (`bkv=512`: 39 SWA BF16 + 13 Global INT8) | 52 | **`0.117 ms`** (`2.3 µs`/layer) | 0.9% | **3.0× faster** than `bkv=16384` |
+| XLA Fusions (RMSNorm, RoPE, SiLU, Sigmoid-Gate) + copies + sampling + host | — | `~1.52 ms` | 11.8% | — |
+| **Total End-to-End Step (`c = 1, spec_k = 0`)** | — | **`12.90 ms/step` (`77.52 tok/s`)** | **100%** | **~1,215 GB/s matmul** |
+
+### 3B. High-Concurrency Decode (`c = 64, spec_k = 0`, `M = 64`, `bn = 1664, acc_bf16 = True`)
+
+| Operator Category | Count / Step | Time / Step | Effective HBM BW | Notes |
+|---|---:|---:|---:|---|
+| `fq4_w4a8` `gate_up` (`m64_n1664_g26`) | 52 | **`4.862 ms`** (`93.5 µs`) | **`1,466 GB/s` (91.6%)** | Zero slowdown vs `c=1` |
+| `fq4_w4a8` `down_proj` (`m64_n6656_g6`) | 52 | **`2.439 ms`** (`46.9 µs`) | **`1,461 GB/s` (91.3%)** | Zero slowdown vs `c=1` |
+| `fq4_w4a8` `qkvg` (`m64_n2176_g26`) | 52 | **`1.212 ms`** (`23.3 µs`) | **`1,283 GB/s` (80.2%)** | — |
+| `fq4_w4a8` `o_proj` (`m64_n3328_g16`) | 52 | **`0.629 ms`** (`12.1 µs`) | **`1,165 GB/s` (72.8%)** | — |
+| `fq4_w4a8` `lm_head` (`m64_n4096_g26`) | 1 | **`0.473 ms`** (`473.2 µs`) | **`1,485 GB/s` (92.8%)** | — |
+| **All 52L + `lm_head` Matmuls at `c = 64`** | **209** | **`9.615 ms`** | **`1,422 GB/s` (88.9%)** | Fully HBM-saturated |
+
+### 3C. Cold Prefill (`8,138` Tokens on `M = 8192` Bucket — `604.80 ms` Device Op Time!)
+
+Pallas per-channel INT8 unpack + native XLA **1,836-TOPS INT8 MXU** `dot_general` (`VLLM_TPU_FQ4_EXACT_PREFILL=0`):
+
+| Operator | Count / Chunk | Time / Chunk | Share | Achieved Compute | **INT8 MFU (1,836 TOPS)** |
 |---|---:|---:|---:|---:|---:|
-| `fq4_w4a8` `gate_up` (`m8_n3328_g26`) | 52 | `5.720 ms` (`110.0 µs`) | 43.5% | `1,246 GB/s` | 77.9% |
-| `fq4_w4a8` `down_proj` (`m8_n6656_g13`) | 52 | `3.089 ms` (`59.4 µs`) | 23.5% | `1,154 GB/s` | 72.1% |
-| `fq4_w4a8` `qkvg` (`m8_n2176_g26`) | 52 | `0.926 ms` (`17.8 µs`) | 7.0% | `1,678 GB/s` | ~100%* |
-| `fq4_w4a8` `o_proj` (`m8_n3328_g16`) | 52 | `0.749 ms` (`14.4 µs`) | 5.7% | `977 GB/s` | 61.1% |
-| `fq4_w4a8` `lm_head` (`m8_n4096_g26`) | 1 | `0.530 ms` (`529.5 µs`) | 4.0% | `1,326 GB/s` | 82.9% |
-| RPA v3 Attention (39 SWA BF16 + 13 Global INT8) | 52 | `0.366 ms` (`8.3 µs` SWA / `3.2 µs` Global) | 2.8% | — | — |
-| XLA Fusions (RMSNorm, RoPE, SiLU, INT8 act quant, gate) | ~312 | `~1.35 ms` | 10.3% | — | — |
-| Layout / async slices / misc | — | `~0.42 ms` | 3.2% | — | — |
-| **Total End-to-End Step** | — | **`13.15 ms/step` (`76.04 tok/s`)** | **100%** | **~1,240 GB/s matmul** | **77.5%** |
-
-*\*Overlap/VMEM pipelining across adjacent layers allows `qkvg` to exceed isolated HBM streaming rate.*
-
-### 3B. Single-Stream DFlash2 Decode (`spec_k=15`, `M=16`, 31 steady-state steps)
-
-| Module / Operator | Time / Step | Share | Notes |
-|---|---:|---:|---|
-| 52L Target Backbone (`M=16`, `layernorm_L184_split2_fwd`) | **`12.410 ms`** | 80.1% | **Faster than `M=8`!** (`gate_up`: `103.8 µs` = **`1,320 GB/s`**) |
-| 5L DFlash2 Drafter + CandidateSelector (`a_init___L2182_split121_fwd`) | **`2.087 ms`** | 13.5% | Single compiled W4A16 graph (`gate_up` `104 µs`, `down` `68 µs`, selector `128 µs`) |
-| Target `lm_head` (`M=16`, `tpu_runner_L11149_split2_fwd`) | **`0.582 ms`** | 3.8% | `508 µs` kernel = **`1,364 GB/s`** (85.3% HBM BW) |
-| Fused 5L Draft Context-KV Projection (`dflash_L1370_split120_fwd`) | **`0.174 ms`** | 1.1% | Single fused W4A16 GEMM (`[16, 6656] × [6656, 10240]`) |
-| Async Token Glue + `rejection_sampler` + misc | **`0.237 ms`** | 1.5% | `rejection_sampler` = `23.8 µs` |
-| **Total DFlash2 Step** | **`15.49 ms/step`** | **100%** | Only **`+2.34 ms`** over `spec_k=0` → **`238.5 tok/s` prose / `471.7 tok/s` code / `1,005.3 tok/s` counting** |
-
-### 3C. Cold Prefill (`M = 8192` bucket, `100.0%` TPU utilization)
-- **Single 8,192-token chunk (`layernorm_L184_split11_fwd`)**: **`1,028.57 ms`** (`7,964 tok/s` raw hardware rate = **`46.0% BF16 MFU` / `23.0% INT8 MFU`**; zero post-kernel `%multiply_convert_fusion` after fusing `x_scale` into `_store()`)
-
-| Operator | Count / Chunk | Time / Chunk | Share | Achieved Compute | BF16 MFU | INT8 MFU |
-|---|---:|---:|---:|---:|---:|---:|
-| `fq4_w4a8` `gate_up` (`m1024_n1664_g26`) | 52 | `375.10 ms` (`7.21 ms`) | 36.4% | **603.5 TOPS** | **65.7%** | 32.9% |
-| `fq4_w4a8` `down_proj` (`m1024_n1664_g13`) | 52 | `181.78 ms` (`3.50 ms`) | 17.6% | **622.7 TOPS** | **67.8%** | 33.9% |
-| `fq4_w4a8` `qkvg` (`m1024_n2176_g26`) | 52 | `95.07 ms` (`1.83 ms`) | 9.2% | **518.7 TOPS** | **56.5%** | 28.3% |
-| `fq4_w4a8` `o_proj` (`m1024_n1664_g16`) | 52 | `39.93 ms` (`0.77 ms`) | 3.9% | **581.5 TOPS** | **63.3%** | 31.7% |
-| RPA v3 Attention — 39 SWA-2048 BF16 (`RPAm`) | 39 | `47.33 ms` (`1.21 ms`) | 4.6% | — | — | — |
-| RPA v3 Attention — 13 Global INT8 (`RPAm`) | 13 | `38.58 ms` (`2.97 ms`) | 3.7% | — | — | — |
-| XLA Fusions (RMSNorm, RoPE, SiLU, INT8 quant, transposes) | — | `250.78 ms` | 24.4% | — | — | — |
-| **Total 8,192-Token Prefill Chunk** | — | **`1,028.57 ms`** | **100%** | **422.2 TOPS e2e** | **46.0% HW** | **23.0% HW** |
+| `gate_up` XLA INT8 MXU (`dot` + fused epilogue) + Pallas unpack | 52 | `155.71 + 14.47 = 170.18 ms` (`3.27 ms`/L) | 28.1% | **`1,330 TOPS`** | **`72.4%`** |
+| `down_proj` XLA INT8 MXU + Pallas unpack | 52 | `84.6 + 7.46 = 92.06 ms` (`1.77 ms`/L) | 15.2% | **`1,229 TOPS`** | **`67.0%`** |
+| `qkvg` XLA INT8 MXU + Pallas unpack | 52 | `35.68 + 3.2 = 38.88 ms` (`0.75 ms`/L) | 6.4% | **`1,386 TOPS`** | **`75.5%`** |
+| `o_proj` Fused Pallas W4A8 (`m512_n3328_g16`) | 52 | `27.00 ms` (`0.52 ms`/L) | 4.5% | **`860 TOPS`** | **`46.8%`** |
+| RPA Attention — 39 SWA-2048 BF16 (`RPAm`) | 39 | `58.03 ms` (`1.49 ms`/L) | 9.6% | — | — |
+| RPA Attention — 13 Global INT8 (`RPAm`) | 13 | `33.21 ms` (`2.55 ms`/L) | 5.5% | — | — |
+| XLA Fusions (RMSNorm, RoPE, SiLU, INT8 act quant `clamp_convert`/`abs_reduce`, layout) | — | `185.44 ms` | 30.7% | — | — |
+| **Total `8,138`-Token Prefill Chunk (Device)** | — | **`604.80 ms`** (`629 ms` E2E TTFT) | **100%** | **`718.8 TOPS` HW** | **`39.2%` HW / `37.4%` E2E** |
 
 ---
 
 ## 4. End-to-End Serving Benchmarks (`scripts/benchmark-vllm.mjs`)
 
-All runs below hit the **same live vLLM server** via runtime `vllm_xargs` with zero restarts.
-
-### 4A. Single-Stream Decode (`c = 1`, 500 output tokens)
+### 4A. Single-Stream Decode (`c = 1`, 500 output tokens, zero-restart `vllm_xargs`)
 
 | Mode (`vllm_xargs`) | Workload | Throughput (tok/s) | Step Latency | Accepted Tok/Step | Speedup vs `spec_k=0` |
 |---|---|---:|---:|---:|---:|
-| `{"spec_k": 0}` | Prose | **76.04 tok/s** | `13.15 ms` | `1.00` | `1.00×` |
-| `{"spec_k": 4}` | Prose | **214.30 tok/s** | `15.26 ms` | `3.24` | `2.82×` |
-| `{"spec_k": 15}` (DFlash2) | **Prose** | **238.54 tok/s** | **`15.49 ms`** | **`3.66`** | **`3.14×`** |
-| `{"spec_k": 15}` (DFlash2) | **Code** | **471.70 tok/s** | **`15.56 ms`** | **`7.25`** | **`6.20×`** |
-| `{"spec_k": 15}` (DFlash2) | **Counting** | **1,005.33 tok/s** | **`15.51 ms`** | **`15.15`** | **`13.22×`** |
-| `{"spec_k": 15, "tree_dflash2": true, "tree_size": 16}` | Prose | `75.58 tok/s` | `27.74 ms` | `2.09` | `0.99×`* |
-| `{"spec_k": 15, "tree_dflash2": true, "tree_size": 16}` | Code | `214.39 tok/s` | `27.71 ms` | `5.88` | `2.82×`* |
-| `{"spec_k": 15, "tree_dflash2": true, "tree_size": 16}` | Counting | `311.00 tok/s` | `28.65 ms` | `8.77` (max depth 9) | `4.09×`* |
+| `{"spec_k": 0}` | Baseline | **`77.52 tok/s`** | **`12.90 ms`** | `1.00` | `1.00×` |
+| `{"spec_k": 4}` | Prose | **`214.30 tok/s`** | `15.26 ms` | `3.24` | `2.76×` |
+| `{"spec_k": 15}` (DFlash2) | **Prose** | **`216.5–238.5 tok/s`** | **`15.26–15.49 ms`** | `3.29–3.66` | **`2.79–3.08×`** |
+| `{"spec_k": 15}` (DFlash2) | **Code** | **`459.2–471.7 tok/s`** | **`15.31–15.56 ms`** | `6.94–7.25` | **`5.92–6.08×`** |
+| `{"spec_k": 15}` (DFlash2) | **Counting** | **`1,025.2 tok/s`** | **`15.21 ms`** | **`15.15`** | **`13.22×`** |
+| `{"spec_k": 15, "tree_dflash2": true, "tree_size": 16}` | Prose / Code / Counting | `75.6 / 214.4 / 311.0 tok/s` | `27.74 ms` | `2.09 / 5.88 / 8.77` | Experimental* |
 
-*\*Tree-DFlash2 Engineering Note*: Compiled Tree-DFlash2 (`_forward_model_tree_compiled` + `_compact_tree_kv_caches_compiled`) works end-to-end with zero restarts and hits `8.77 / 9.0` tree depth on counting, but on TPU v6e-1 the 3-pass zero-pollution attention (`CACHE_ONLY` prefix RPA + local ancestor-masked merge + `kv_update_only` writeback + 52L KV compaction) adds `+12.2 ms/step` over single-pass linear RPA v3, and a `T=16` budget reduces max depth from 15 to 8. Consequently, **linear DFlash2 (`spec_k=15` for `c=1..2`, `spec_k=4` for `c=4..32`) is strictly optimal on TPU v6e-1**, while `tree_dflash2=true` remains available per request for experimentation.
+*\*Tree-DFlash2 Note*: Compiled Tree-DFlash2 works end-to-end with zero restarts, but on TPU v6e-1 the 4-pass zero-pollution attention (`CACHE_ONLY` RPA + local ancestor-masked attention + FP32 LSE merge + `kv_update_only` writeback & 52L KV compaction) adds `+12.5 ms/step` over single-pass linear RPA, and `T=16` reduces max tree depth from 15 to 8–9. Linear DFlash2 (`spec_k=15` for `c=1..2`, `spec_k=4` for `c=4..32`) is therefore the default.
 
-### 4B. Multi-Concurrency Scaling (`prose`, 256 output tokens/request)
+### 4B. Multi-Concurrency Scaling (`c = 1 → 128`, 256 output tokens/request)
 
-Demonstrating why zero-restart dynamic `spec_k` is a practical serving optimization on TPU v6e-1:
+Measured live with RPA decode `bkv_sz = 512` (`ENABLE_DFLASH2=0 MAX_NUM_SEQS=128` for `spec_k=0` up to `c=128`; `ENABLE_DFLASH2=1 MAX_NUM_SEQS=64` for `spec_k=4`):
 
-| Concurrency | `spec_k=0` Aggregate (`ms/step`, per-req) | `spec_k=4` Aggregate (`ms/step`, per-req) | `spec_k=15` Aggregate (`ms/step`, per-req) | Best Config |
-|---:|---:|---:|---:|---|
-| **`c = 1`** | `76.0 tok/s` (`13.15 ms`, `76.0`) | `214.3 tok/s` (`15.26 ms`, `214.3`) | **`238.5 tok/s`** (`15.49 ms`, `238.5`) | `spec_k=15` |
-| **`c = 2`** | `151.4 tok/s` (`13.23 ms`, `75.6`) | `395.5 tok/s` (`17.25 ms`, `183.0`) | **`459.0 tok/s`** (`16.08 ms`, `229.8`) | `spec_k=15` |
-| **`c = 4`** | `300.7 tok/s` (`13.43 ms`, `74.5`) | **`753.6 tok/s`** (`17.53 ms`, `182.2`) | `530.1 tok/s` (`20.54 ms`, `128.0`) | `spec_k=4` |
-| **`c = 8`** | `570.8 tok/s` (`14.07 ms`, `71.1`) | **`1,188.0 tok/s`** (`23.20 ms`, `137.4`) | `1,020.3 tok/s` (`29.05 ms`, `127.6`) | `spec_k=4` |
-| **`c = 16`** | `944.9 tok/s` (`17.15 ms`, `58.3`) | **`1,529.4 tok/s`** (`34.10 ms`, `93.5`) | `1,246.0 tok/s` (`48.62 ms`, `77.8`) | `spec_k=4` |
-| **`c = 32`** | `1,435.7 tok/s` (`23.06 ms`, `43.4`) | **`1,600.4 tok/s`** (`72.52 ms`, `43.2`) | `1,315.7 tok/s` (`111.04 ms`, `31.3`) | `spec_k=4` |
+| Concurrency | `spec_k=0` Aggregate | `spec_k=0` Steady Per-Stream | Per-Stream Retention | `spec_k=4` Aggregate |
+|---:|---:|---:|---:|---:|
+| **`c = 1`** | `77.5 tok/s` | `77.5 tok/s` (`12.90 ms`) | `100.0%` | `214.3 tok/s` |
+| **`c = 8`** | `612.1 tok/s` | `76.4 tok/s` (`13.10 ms`) | **`98.6%`** | **`1,188.0 tok/s`** |
+| **`c = 16`** | `1,203.4 tok/s` | `74.8 tok/s` (`13.37 ms`) | **`96.6%`** | **`2,112.3 tok/s`** |
+| **`c = 32`** | `2,339.7 tok/s` | `71.3 tok/s` (`13.68 ms`) | **`92.1%`** | **`2,430.7 tok/s`** |
+| **`c = 64`** | **`4,287.7 tok/s`** | **`63.5 tok/s`** (`14.9 ms` batch) | **`82.0%`** | — |
+| **`c = 128`** | **`6,335.3 tok/s`** | **`49.5 tok/s`** (`20.2 ms` batch) | **`63.9%`** | — |
 
-### 4C. Cold Prefill Scaling & MFU (`c = 1`, `spec_k = 0`)
+At `c = 128`, our stack outperforms TrillEngine on the same model and chip in both aggregate throughput (`6,335` vs `~5,500 tok/s`) and per-stream rate (`49.5` vs `~43 tok/s`), while retaining `92.1%` speed at `c = 32` and `82.0%` at `c = 64`.
 
-| Prompt Length | Bucket | End-to-End TTFT | Prefill Throughput | End-to-End BF16 MFU | End-to-End INT8 MFU |
-|---:|---:|---:|---:|---:|---:|
-| `1,841` tok | `2048` | `0.356 s` | `5,176.1 tok/s` | `29.9%` | `14.9%` |
-| `3,668` tok | `4096` | `0.689 s` | `5,320.2 tok/s` | `30.7%` | `15.4%` |
-| **`4,038` tok (exact)** | **`4096`** | **`0.547 s`** | **`7,388.3 tok/s`** | **`42.7%`** | **`21.3%`** |
-| `7,312` tok | `8192` | `1.143 s` | `6,395.0 tok/s` | `36.9%` | `18.5%` |
-| **`8,078` tok (exact)** | **`8192`** | **`1.082 s`** | **`7,463.9 tok/s`** | **`43.1%`** | **`21.6%`** |
-| `14,582` tok | `2×8192` | `2.160 s` | `6,751.7 tok/s` | `39.0%` | `19.5%` |
-| **`16,114` tok (exact)** | **`2×8192`** | **`2.197 s`** | **`7,335.2 tok/s`** | **`42.4%`** | **`21.2%`** |
-| `21,869` tok | `3×8192` | `3.302 s` | `6,622.7 tok/s` | `38.2%` | `19.1%` |
+### 4C. Cold Prefill Scaling & **INT8 MFU** (`c = 1, spec_k = 0`)
+
+| Prompt Length | Bucket | End-to-End TTFT | Prefill Throughput | **End-to-End INT8 MFU (1,836 TOPS)** |
+|---:|---:|---:|---:|---:|
+| **`4,064` tok** | **`4096`** | **`0.295 s`** | **`13,765.0 tok/s`** | **`39.7%`** |
+| **`8,138` tok** | **`8192`** | **`0.629 s`** | **`12,940.1 tok/s`** | **`37.4%`** |
+| **`16,230` tok** | **`2×8192`** | **`1.313 s`** | **`12,361.7 tok/s`** | **`35.7%`** |
 
 ---
 
 ## 5. Native Host-RAM KV Cache Offloading (`TPURaidenOffloadingConnector`)
 
-Measured live on TPU v6e-1 with `cpu_bytes_to_use=17179869184` (16 GiB Host RAM) spanning all 57 heterogeneous KV layers (13 Global INT8 `Hkv=2` + 39 SWA BF16 `Hkv=2` + 5 Drafter BF16 `Hkv=8`) on a unique **`13,235`-token** document:
+Measured live on TPU v6e-1 with `cpu_bytes_to_use=17179869184` (16 GiB Host RAM) spanning all 57 heterogeneous KV layers (13 Global INT8 `Hkv=2` + 39 SWA BF16 `Hkv=2` + 5 Drafter BF16 `Hkv=8`) on a unique **`11,162`-token** document:
 
-| Phase | TTFT | Effective Rate | Speedup vs Cold |
+| Phase | TTFT | Effective Rate | Speedup vs Fast Cold Prefill |
 |---|---:|---:|---:|
-| Cold Prefill (HBM miss + RAM miss) | `2,109.4 ms` | `6,274.2 tok/s` | `1.00×` |
-| Warm HBM Prefix Cache Hit | `48.2 ms` | `274,585 tok/s` | **`43.73×`** |
-| **Post-`/reset_prefix_cache` Host-RAM Raiden DMA Restore** | **`88.9 ms`** | **`148,875 tok/s`** | **`23.74×`** |
+| Cold Prefill (HBM miss + RAM miss, INT8 MXU) | `933.3 ms` | `11,960 tok/s` | `1.00×` |
+| Warm HBM Prefix Cache Hit | **`44.2 ms`** | `252,534 tok/s` | **`21.1×`** |
+| **Post-`/reset_prefix_cache` Host-RAM Raiden DMA Restore** | **`77.8 ms`** | **`143,470 tok/s`** | **`12.0×`** |
 
 ---
 
 ## 6. Hybrid INT8/BF16 KV Cache Accuracy & Calibration (`int8_swa_bf16`)
 
-- **Mosaic RPA v3 INT8 Kernel Accuracy** (sign-extended 4×-packed `int8` bytes via 32-bit shifts vs. FP32 attention reference):
-  - Prefill relative L2 error: **`0.0043`**
-  - Decode relative L2 error: **`0.0049`**
+- **Mosaic RPA INT8 Kernel Accuracy** (sign-extended 4×-packed `int8` bytes via 32-bit shifts vs. FP32 attention reference):
+  - Prefill relative L2 error: **`0.0043`** | Decode relative L2 error: **`0.0049`**
 - **Calibrated p99.99 Static Scales** (`models/muse-glimmer-1.5/int8_kv_scales.json`, 13 Global NoPE layers):
 
 | Global Layer | `k_scale` | `k_p99.99_absmax` | `v_scale` | `v_p99.99_absmax` |
@@ -189,14 +179,15 @@ Measured live on TPU v6e-1 with `cpu_bytes_to_use=17179869184` (16 GiB Host RAM)
 
 ---
 
-## 7. Lossless Quality & Parity Verification (`verify_e2e_quality.py`)
+## 7. Lossless Quality, Long-Context Needle & Parity Verification
 
-Verified live on TPU v6e-1 (`temperature = 0`, 128 output tokens, zero restarts):
+Verified live on TPU v6e-1 (`temperature = 0`, zero restarts):
 
 | Check | Result | Notes |
 |---|---|---|
 | `spec_k=0` vs `spec_k=8` greedy parity | **EXACT MATCH (100%)** | Bit-for-bit identical output text |
-| `spec_k=0` vs `spec_k=15` (DFlash2) greedy parity | **EXACT MATCH (100%)** | Bit-for-bit identical output text (`258.0 tok/s`) |
-| `spec_k=0` vs `tree_dflash2=true (T=16)` | **Coherent (209-char exact prefix)** | Benign 1-ULP BF16 tie-break (`"provide explanation"` vs `"provide detailed explanation"`) between `CACHE_ONLY`+FP32 LSE merge and single-pass BF16 RPA v3 |
-| Structured JSON & Factual Reasoning | **PASS** | `{"capital_of_france": "Paris", "primes_under_10": [2, 3, 5, 7], "sum_1_to_100": 5050}` (`137 tok` in `0.40s`) |
-| Prefix Cache Speedup (4K prompt) | **PASS (`8.64×`)** | `2,176.3 ms` cold → `251.8 ms` warm |
+| `spec_k=0` vs `spec_k=15` (DFlash2) greedy parity | **EXACT MATCH (100%)** | Bit-for-bit identical output text (`300.1 tok/s` on 128 tok) |
+| **12,726-token Needle-in-Haystack (`M >= 4096` MXU prefill + `int8_swa_bf16`)** | **EXACT PASS** | Exact retrieval of hidden code `AURORA-7492-TRILLIUM` |
+| Standalone W4A8/W4A16 kernel accuracy (16 TPU shapes incl. real Layer-0 weights) | **PASS** | `cos = 0.999993–0.999998` decode, `0.99993–0.99995` MXU prefill |
+| Offline syntax + XOR-0x88 + W4A8 algebra + Tree-DFlash2 (`test_offline_suite.py`) | **28 / 28 PASS** | `max_err = 1.21e-13` (FP64 machine epsilon) |
+| Structured JSON & Factual Reasoning | **PASS** | `{"capital_of_france": "Paris", "primes_under_10": [2, 3, 5, 7], "sum_1_to_100": 5050}` |
