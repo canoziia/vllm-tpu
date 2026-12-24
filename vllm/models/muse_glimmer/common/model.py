@@ -1524,6 +1524,9 @@ class MuseGlimmerMLP(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
+        if getattr(self.gate_up_proj, "_fq4_fused_swiglu", False):
+            x, _ = self.down_proj(gate_up)
+            return x
         x = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
         x, _ = self.down_proj(x)
         return x
@@ -1678,6 +1681,19 @@ class MuseGlimmerAttention(nn.Module):
             )
         )
 
+        self.use_tpu_fused_qk = (
+            (current_platform.is_tpu() or current_platform.device_type == "tpu")
+            and self.head_dim == 128
+            and (
+                self.rotary_emb is None
+                or (
+                    isinstance(self.rotary_emb, RotaryEmbedding)
+                    and self.rotary_emb.is_neox_style
+                    and self.rotary_emb.rotary_dim == self.head_dim
+                )
+            )
+        )
+
         is_sliding = config.layer_types[self.layer_idx] == "sliding_attention"
         sliding_window = config.sliding_window if is_sliding else None
         self.attn = Attention(
@@ -1713,6 +1729,32 @@ class MuseGlimmerAttention(nn.Module):
                 self.qk_norm.variance_epsilon,
                 self.scale_query_by,
             )
+        elif self.use_tpu_fused_qk and positions.ndim == 1:
+            # Single-pass 3D FP32 QK-norm + Q pre-scale + NEOX RoPE across all
+            # (num_heads + num_kv_heads) heads on TPU, eliminating 2D reshapes
+            # and intermediate BF16<->FP32 roundtrips.
+            qk_total_heads = self.num_heads + self.num_kv_heads
+            qk = qkv[:, : self.q_size + self.kv_size].view(
+                -1, qk_total_heads, self.head_dim
+            ).float()
+            inv_rms = torch.rsqrt(
+                qk.square().mean(dim=-1, keepdim=True) + self.qk_norm.variance_epsilon
+            )
+            qk = qk * inv_rms
+            if self.rotary_emb is not None:
+                cos_sin_cache = self.rotary_emb._match_cos_sin_cache_dtype(v)
+                cos_sin = cos_sin_cache[positions]
+                cos, sin = cos_sin.chunk(2, dim=-1)
+                cos = cos.unsqueeze(1).float()
+                sin = sin.unsqueeze(1).float()
+                x1, x2 = qk.chunk(2, dim=-1)
+                qk = torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1)
+            q = (
+                (qk[:, : self.num_heads] * self.scale_query_by)
+                .to(v.dtype)
+                .reshape(-1, self.q_size)
+            )
+            k = qk[:, self.num_heads :].to(v.dtype).reshape(-1, self.kv_size)
         else:
             # QK-norm over head_dim, fp32, applied BEFORE RoPE; then pre-scale q.
             q = q.reshape(-1, self.head_dim)

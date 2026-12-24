@@ -186,6 +186,12 @@ class TorchCompileWithNoGuardsWrapper:
         return self._compiled_callable.aot_compile((args, kwargs))
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        # When tracing inside an outer torch.compile region (e.g. Tree-DFlash2
+        # target verification), invoke self.forward directly so the outer graph
+        # traces the active attention metadata instead of dispatching to the
+        # cached non-tree compiled bytecode.
+        if torch.compiler.is_compiling():
+            return self.forward(*args, **kwargs)
         if envs.VLLM_USE_BYTECODE_HOOK:
             if (
                 self.vllm_config.compilation_config.mode

@@ -3546,16 +3546,55 @@ class Scheduler(SchedulerInterface):
 
     def add_request(self, request: Request) -> None:
         self._idle_step = None
-        if request.sampling_params is not None and request.sampling_params.extra_args:
-            from vllm.v1.core.sched.tpu_spec_control import parse_request_spec_control
-
-            ctrl = parse_request_spec_control(
-                request.sampling_params.extra_args,
-                self.num_spec_tokens,
+        if self.num_spec_tokens > 0:
+            from vllm.v1.core.sched.tpu_spec_control import (
+                default_tree_dflash2_enabled,
+                default_tree_size,
+                parse_request_spec_control,
             )
+
+            extra_args = (
+                request.sampling_params.extra_args
+                if request.sampling_params is not None
+                else None
+            )
+            ctrl = parse_request_spec_control(extra_args, self.num_spec_tokens)
             request.tpu_spec_control = ctrl
+
+            spec_cfg = self.vllm_config.speculative_config
+            draft_linear_k = self.num_spec_tokens
+            if spec_cfg is not None and spec_cfg.method in ("dflash", "dflash2"):
+                draft_mc = spec_cfg.draft_model_config
+                if draft_mc is not None:
+                    hf_cfg = draft_mc.hf_config
+                    dflash_cfg = getattr(hf_cfg, "dflash_config", None) or {}
+                    native_blk = dflash_cfg.get("block_size") or getattr(
+                        hf_cfg, "block_size", None
+                    )
+                    if native_blk is not None:
+                        draft_linear_k = min(
+                            self.num_spec_tokens, max(1, int(native_blk) - 1)
+                        )
+                    elif self.num_spec_tokens > 15:
+                        draft_linear_k = 15
+
+            use_tree = (
+                default_tree_dflash2_enabled()
+                if ctrl.tree_dflash2 is None
+                else ctrl.tree_dflash2
+            )
             if ctrl.spec_k is not None:
                 request.verification_draft_limit = ctrl.spec_k
+            elif use_tree:
+                ts = (
+                    default_tree_size()
+                    if ctrl.tree_size is None
+                    else ctrl.tree_size
+                )
+                ts = max(2, min(32, 1 + self.num_spec_tokens, ts))
+                request.verification_draft_limit = ts - 1
+            elif draft_linear_k < self.num_spec_tokens:
+                request.verification_draft_limit = draft_linear_k
         existing = self.requests.get(request.request_id)
         if existing is not None:
             update = StreamingUpdate.from_request(request)
