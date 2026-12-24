@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
@@ -381,6 +382,10 @@ class Scheduler(SchedulerInterface):
                 vllm_max_batch_size=self.scheduler_config.max_num_seqs,
                 vllm_num_speculative_tokens=self.num_spec_tokens,
             )
+        spec_max_c = int(os.environ.get("VLLM_TPU_SPEC_MAX_CONCURRENCY", "0"))
+        self.spec_max_concurrency: int | None = (
+            spec_max_c if (self.num_spec_tokens > 0 and spec_max_c > 0) else None
+        )
 
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
 
@@ -869,6 +874,14 @@ class Scheduler(SchedulerInterface):
         # starving other requests of the token budget. When it is the only
         # request there is nobody to starve, so let it use the whole budget.
         num_running, num_waiting = self.get_request_counts()
+        disable_spec_this_step = (
+            self.spec_max_concurrency is not None
+            and (num_running + num_waiting) > self.spec_max_concurrency
+        )
+        if disable_spec_this_step:
+            for _req in self.running:
+                if _req.spec_token_ids:
+                    _req.spec_token_ids = []
         long_prefill_token_threshold = self._effective_long_prefill_threshold(
             num_running + num_waiting
         )
@@ -995,7 +1008,9 @@ class Scheduler(SchedulerInterface):
                     new_blocks = self.kv_cache_manager.allocate_slots(
                         request,
                         num_new_tokens,
-                        num_lookahead_tokens=self.num_lookahead_tokens,
+                        num_lookahead_tokens=(
+                            0 if disable_spec_this_step else self.num_lookahead_tokens
+                        ),
                     )
 
                     if new_blocks is not None:
@@ -1526,6 +1541,7 @@ class Scheduler(SchedulerInterface):
                     # Not for diffusion where draft tokens can't be padded.
                     if (
                         (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
+                        and not disable_spec_this_step
                         and getattr(request, "verification_draft_limit", None) is None
                         and self.num_sampled_tokens_per_step > 0
                         and num_new_tokens == 1
@@ -1638,7 +1654,10 @@ class Scheduler(SchedulerInterface):
                 # During async KV load, no forward pass is run yet.
                 # Allocate speculative lookahead slots later to avoid
                 # mismatching local and remote block counts.
-                limit_lookahead_tokens = load_kv_async and self.num_lookahead_tokens > 0
+                limit_lookahead_tokens = (
+                    (load_kv_async or disable_spec_this_step)
+                    and self.num_lookahead_tokens > 0
+                )
                 effective_lookahead_tokens = (
                     0 if limit_lookahead_tokens else self.num_lookahead_tokens
                 )
@@ -1993,6 +2012,12 @@ class Scheduler(SchedulerInterface):
             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
                 len(num_scheduled_tokens)
             ]
+        if disable_spec_this_step or (
+            self.spec_max_concurrency is not None
+            and len(num_scheduled_tokens) > self.spec_max_concurrency
+        ):
+            drafts_needed = False
+            num_spec_tokens_to_schedule = 0
 
         # Collect per-request runtime speculative overrides (spec_k / tree_dflash2).
         spec_control_overrides: dict[str, dict[str, int | bool | None]] | None = None

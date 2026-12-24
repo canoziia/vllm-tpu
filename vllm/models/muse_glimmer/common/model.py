@@ -1079,6 +1079,7 @@ class MuseGlimmerVisionEncoder(nn.Module):
             config.num_attention_heads, self.head_dim
         )
         self.ln_post = nn.LayerNorm(hidden_size)
+        self._cpu_offloaded: bool = False
 
         expected_output = hidden_size * self.merge_size**2
         if out_hidden_size != expected_output:
@@ -1171,12 +1172,21 @@ class MuseGlimmerVisionEncoder(nn.Module):
         )
         return indices, weights
 
+    def offload_to_cpu(self) -> None:
+        self.to("cpu")
+        self._cpu_offloaded = True
+
     def _get_pos_emb(
         self, grid_height: int, grid_width: int, device: torch.device
     ) -> torch.Tensor:
         indices, weights = self._get_pos_emb_layout(grid_height, grid_width)
+        pos_table = (
+            self.positional_embedding_vlm.to(device)
+            if self.positional_embedding_vlm.device != device
+            else self.positional_embedding_vlm
+        )
         return (
-            self.positional_embedding_vlm[async_tensor_h2d(indices, device=device)]
+            pos_table[async_tensor_h2d(indices, device=device)]
             * async_tensor_h2d(weights, device=device)[..., None]
         ).sum(0)
 
@@ -1337,18 +1347,39 @@ class MuseGlimmerVisionEncoder(nn.Module):
 
         pixel_values = pixel_values.to(device=device, dtype=dtype)
         # Per group: one matmul over the whole call is not bit-identical on all GPUs.
-        hidden_states = torch.cat(
-            [
-                self.conv1_linear(patches)
-                for patches in pixel_values.split(global_seq_lens)
-            ]
-        )
+        if self._cpu_offloaded:
+            self.conv1_linear.to(device)
+            try:
+                hidden_states = torch.cat(
+                    [
+                        self.conv1_linear(patches)
+                        for patches in pixel_values.split(global_seq_lens)
+                    ]
+                )
+            finally:
+                self.conv1_linear.to("cpu")
+        else:
+            hidden_states = torch.cat(
+                [
+                    self.conv1_linear(patches)
+                    for patches in pixel_values.split(global_seq_lens)
+                ]
+            )
         pos_embs = {
             grid: self._get_pos_emb(*grid, device).to(dtype) for grid in layouts
         }
-        hidden_states = self.ln_pre(
-            hidden_states + torch.cat([pos_embs[grid] for grid in grids])
-        )
+        if self._cpu_offloaded:
+            self.ln_pre.to(device)
+            try:
+                hidden_states = self.ln_pre(
+                    hidden_states + torch.cat([pos_embs[grid] for grid in grids])
+                )
+            finally:
+                self.ln_pre.to("cpu")
+        else:
+            hidden_states = self.ln_pre(
+                hidden_states + torch.cat([pos_embs[grid] for grid in grids])
+            )
         rotary_pos_emb_cos, rotary_pos_emb_sin = self._make_2d_rope(
             async_tensor_h2d(np.concatenate(heights).astype(np.float32), device=device),
             async_tensor_h2d(np.concatenate(widths).astype(np.float32), device=device),
@@ -1383,17 +1414,36 @@ class MuseGlimmerVisionEncoder(nn.Module):
             )
             if attention_metadata is None:
                 raise ValueError("MuseGlimmer sparse attention metadata is missing")
-            hidden_states = block(
-                hidden_states,
-                rotary_pos_emb_cos,
-                rotary_pos_emb_sin,
-                *attention_metadata,
-            )
+            if self._cpu_offloaded:
+                block.to(device)
+                try:
+                    hidden_states = block(
+                        hidden_states,
+                        rotary_pos_emb_cos,
+                        rotary_pos_emb_sin,
+                        *attention_metadata,
+                    )
+                finally:
+                    block.to("cpu")
+            else:
+                hidden_states = block(
+                    hidden_states,
+                    rotary_pos_emb_cos,
+                    rotary_pos_emb_sin,
+                    *attention_metadata,
+                )
 
         hidden_states = hidden_states.squeeze(0)
         if inverse is not None:
             hidden_states = hidden_states[inverse]
-        hidden_states = self.ln_post(hidden_states)
+        if self._cpu_offloaded:
+            self.ln_post.to(device)
+            try:
+                hidden_states = self.ln_post(hidden_states)
+            finally:
+                self.ln_post.to("cpu")
+        else:
+            hidden_states = self.ln_post(hidden_states)
 
         if pool_factor > 1:
             hidden_states, post_grids = self._pool_video_features(
@@ -1424,7 +1474,11 @@ class MuseGlimmerVisionEncoder(nn.Module):
         grid_thw: torch.Tensor,
         pool_factor: int = 1,
     ) -> torch.Tensor:
-        device = self.conv1_linear.weight.device
+        device = (
+            pixel_values.device
+            if self._cpu_offloaded
+            else self.conv1_linear.weight.device
+        )
         dtype = self.conv1_linear.weight.dtype
         has_sparse_layers = any(
             layer_type != "full_attention" for layer_type in self.layer_types
@@ -2117,6 +2171,7 @@ class MuseGlimmerForCausalLM(
             self.vision_adapter = None
             self.vision_projection = None
 
+        self._vision_cpu_offloaded: bool = False
         self.lm_head = ParallelLMHead(
             text_config.vocab_size,
             text_config.hidden_size,
@@ -2164,6 +2219,31 @@ class MuseGlimmerForCausalLM(
             video_grid_thw=kwargs.pop("video_grid_thw", None),
         )
 
+    def maybe_offload_vision_tower(self) -> bool:
+        """Offload vision encoder/adapter/projection weights to CPU RAM.
+
+        Mirrors DeepSeek-V4.1's `VLLM_DSV41_OFFLOAD_VISION_EMBED` pattern so
+        vision weights consume 0 B of permanent TPU HBM while multimodal
+        requests still work on demand via layer-by-layer H2D streaming.
+        """
+        import gc
+        import os
+
+        if (
+            os.environ.get("VLLM_TPU_OFFLOAD_VISION", "0") != "1"
+            or not self.has_vision
+            or self.vision_encoder is None
+            or self.vision_adapter is None
+            or self.vision_projection is None
+        ):
+            return False
+        self.vision_encoder.offload_to_cpu()
+        self.vision_adapter.to("cpu")
+        self.vision_projection.to("cpu")
+        self._vision_cpu_offloaded = True
+        gc.collect()
+        return True
+
     def _encode_pixel_values(
         self,
         pixel_values: torch.Tensor,
@@ -2177,8 +2257,19 @@ class MuseGlimmerForCausalLM(
         ):
             raise ValueError("This MuseGlimmer checkpoint has no vision tower")
         features = self.vision_encoder(pixel_values, grid_thw, pool_factor=pool_factor)
-        features = self.vision_adapter(features)
-        features = self.vision_projection(features)
+        if self._vision_cpu_offloaded:
+            dev = features.device
+            self.vision_adapter.to(dev)
+            self.vision_projection.to(dev)
+            try:
+                features = self.vision_adapter(features)
+                features = self.vision_projection(features)
+            finally:
+                self.vision_adapter.to("cpu")
+                self.vision_projection.to("cpu")
+        else:
+            features = self.vision_adapter(features)
+            features = self.vision_projection(features)
         # Weightless RMSNorm via F.rms_norm so eager vision encoding uses
         # PyTorch's fused kernel instead of unfused native IR under Inductor.
         features = F.rms_norm(

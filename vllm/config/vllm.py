@@ -2763,6 +2763,15 @@ class VllmConfig:
                 max_num_batched_tokens
             )
             if max_draft_seqs is not None:
+                spec_max_c = int(
+                    os.environ.get("VLLM_TPU_SPEC_MAX_CONCURRENCY", "0")
+                )
+                if spec_max_c > 0 and max_draft_seqs >= spec_max_c:
+                    # Adaptive concurrency cutoff disables drafting above
+                    # spec_max_c, so the draft pass never sees > spec_max_c
+                    # requests and must not cap max_num_active_seqs.
+                    max_draft_seqs = None
+            if max_draft_seqs is not None:
                 max_num_active_seqs = (
                     self.scheduler_config.max_num_active_seqs
                     or self.scheduler_config.max_num_seqs

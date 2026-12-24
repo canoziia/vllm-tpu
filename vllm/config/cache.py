@@ -71,6 +71,8 @@ CacheDType = Literal[
     "nvfp4_swa_fp8",
     "nvfp4_4over6_swa_fp8",
     "int8_swa_bf16",
+    "int4",
+    "int4_swa_bf16",
     "fp8_swa_bf16",
 ]
 
@@ -187,6 +189,7 @@ KV_CACHE_DTYPE_RECIPES: dict[str, tuple[CacheDType, CacheDType]] = {
     "nvfp4_swa_fp8": ("nvfp4", "fp8"),
     "nvfp4_4over6_swa_fp8": ("nvfp4_4over6", "fp8"),
     "int8_swa_bf16": ("int8", "bfloat16"),
+    "int4_swa_bf16": ("int4", "bfloat16"),
     "fp8_swa_bf16": ("fp8", "bfloat16"),
 }
 
