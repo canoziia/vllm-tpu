@@ -32,8 +32,8 @@ Key environment variables supported by [`launch.sh`](launch.sh):
 | `KV_CACHE_DTYPE` | `int8_swa_bf16` | Hybrid 13 Global INT8 + 39 SWA BF16 (`auto` for pure BF16) |
 | `VLLM_KV_CACHE_LAYOUT` | `NHD` | Exact 2.0× INT8 KV packing for `n_kv=2, hd=128` + `tp=1` draft compat |
 | `VLLM_TPU_INT8_KV_SCALES_PATH` | `models/muse-glimmer-1.5/int8_kv_scales.json` | Calibrated per-layer static INT8 K/V scales |
-| `ENABLE_RAIDEN_OFFLOAD` | `1` | Enables `TPURaidenOffloadingConnector` Host-RAM KV cache offloading |
-| `RAIDEN_CPU_BYTES_GB` | `40` | Host RAM capacity reserved for L1 offloaded KV blocks |
+| `ENABLE_RAIDEN_OFFLOAD` | `1` | Enables `TPURaidenOffloadingConnector` Host-RAM KV cache offloading (adds `--disable-hybrid-kv-cache-manager`) |
+| `OFFLOAD_CPU_BYTES` | `17179869184` | Host RAM capacity in bytes reserved for L1 offloaded KV blocks (default 16 GiB) |
 | `NUM_SPEC_TOKENS` | `15` | Max DFlash2 block draft length (`block_size=16`) |
 | `VLLM_TPU_TREE_DFLASH2` | `0` | Global default for Tree-DFlash2 (overridable per request via `vllm_xargs`) |
 | `VLLM_TPU_FQ4_W4A16` | `0` | Force target linears to W4A16 for A/B debugging against W4A8 |

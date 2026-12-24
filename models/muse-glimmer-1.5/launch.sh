@@ -21,8 +21,8 @@ PORT="${VLLM_PORT:-8000}"
 API_KEY="${VLLM_API_KEY:-tpu-local-key}"
 
 KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-int8_swa_bf16}"
-MAX_MODEL_LEN="${MAX_MODEL_LEN:-131072}"
-MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-32768}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-32}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.92}"
 ENABLE_DFLASH2="${ENABLE_DFLASH2:-1}"
@@ -34,17 +34,45 @@ LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY:-0}"
 # NHD achieves exact 2.0x INT8 KV compression for num_kv_heads=2, head_dim=128
 # (kv_packing=4 -> ceil(4/4)=1 vs bf16 kv_packing=2 -> ceil(4/2)=2) and works
 # natively with tp=1 DFlash2 drafter + kv_update_only RPA v3 kernels.
+# Colab SSH shells strip container PID-1 TPU env vars (crucially
+# VBAR_CONTROL_SERVICE_URL=172.28.0.1:8353 and SLICE_BUILDER_WORKER_IPS).
+# Inherit them automatically from /proc/1/environ if unset.
+if [[ -z "${VBAR_CONTROL_SERVICE_URL:-}" && -r /proc/1/environ ]]; then
+  while IFS='=' read -r k v; do
+    case "$k" in
+      TPU_*|PJRT_*|VBAR_*|SLICE_BUILDER_*|XRT_*|LIBTPU_*)
+        if [[ -z "${!k:-}" ]]; then
+          export "${k}=${v}"
+        fi
+        ;;
+    esac
+  done < <(tr '\0' '\n' < /proc/1/environ)
+fi
+export PJRT_DEVICE="${PJRT_DEVICE:-TPU}"
+export TPU_SKIP_MDS_QUERY="${TPU_SKIP_MDS_QUERY:-1}"
+export TPU_WORKER_HOSTNAMES="${TPU_WORKER_HOSTNAMES:-localhost}"
+export TPU_WORKER_ID="${TPU_WORKER_ID:-0}"
+
+# Preload tcmalloc if available to avoid glibc ptmalloc host-dispatch contention.
+if [[ -z "${LD_PRELOAD:-}" && -f /usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4 ]]; then
+  export LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4
+fi
+
 export VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-NHD}"
 export VLLM_TPU_TREE_DFLASH2="${VLLM_TPU_TREE_DFLASH2:-0}"
 export VLLM_TPU_TREE_SIZE="${VLLM_TPU_TREE_SIZE:-16}"
 export VLLM_TPU_INT8_KV_K_SCALE="${VLLM_TPU_INT8_KV_K_SCALE:-0.0625}"
 export VLLM_TPU_INT8_KV_V_SCALE="${VLLM_TPU_INT8_KV_V_SCALE:-0.0625}"
+export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="${TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT:-/content/tpu_compile_cache}"
+mkdir -p "${TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT}"
 if [[ -z "${VLLM_TPU_INT8_KV_SCALES_PATH:-}" && -f "${SCRIPT_DIR}/int8_kv_scales.json" ]]; then
   export VLLM_TPU_INT8_KV_SCALES_PATH="${SCRIPT_DIR}/int8_kv_scales.json"
 fi
 
+VLLM_BIN="${VLLM_BIN:-$(if [[ -x /content/venv/bin/vllm ]]; then echo /content/venv/bin/vllm; else echo vllm; fi)}"
+
 ARGS=(
-  vllm serve "${MODEL_PATH}"
+  "${VLLM_BIN}" serve "${MODEL_PATH}"
   --served-model-name "meta-models/Muse-Glimmer-1.5-30B-INT4"
   --host "${HOST}"
   --port "${PORT}"
@@ -56,6 +84,7 @@ ARGS=(
   --max-num-seqs "${MAX_NUM_SEQS}"
   --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS}"
   --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION}"
+  --compilation-config '{"compile_sizes":[8,16,32,64,128,256,512,1024,2048,4096,8192]}'
   --enable-prefix-caching
   --enable-auto-tool-choice
   --tool-call-parser muse_glimmer
@@ -73,7 +102,13 @@ fi
 
 if [[ "${ENABLE_RAIDEN_OFFLOAD}" == "1" ]]; then
   KV_TRANSFER_JSON="{\"kv_connector\":\"TPURaidenOffloadingConnector\",\"kv_connector_module_path\":\"vllm_torchtpu.offload.raiden_connector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"cpu_bytes_to_use\":${OFFLOAD_CPU_BYTES}}}"
-  ARGS+=(--kv-transfer-config "${KV_TRANSFER_JSON}")
+  ARGS+=(--disable-hybrid-kv-cache-manager --kv-transfer-config "${KV_TRANSFER_JSON}")
+fi
+
+if [[ -n "${PROFILER_DIR:-}" ]]; then
+  mkdir -p "${PROFILER_DIR}"
+  export VLLM_SERVER_DEV_MODE=1
+  ARGS+=(--profiler-config "{\"profiler\":\"torch\",\"torch_profiler_dir\":\"${PROFILER_DIR}\"}")
 fi
 
 echo "Launching vLLM TPU v6e-1:"

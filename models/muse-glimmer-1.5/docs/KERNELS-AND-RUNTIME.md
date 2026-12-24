@@ -12,13 +12,24 @@ Exact dequantization formula:
 
 $$W_{n,k} = \bigl(q_{n,k} + \text{offset}_{n, g(k)}\bigr) \cdot \text{scale}_{n, g(k)}$$
 
-### Signed `int4` XOR-`0x88` Trick
+### K-Major Split-Half Signed INT8-Packed Layout (Why Not `bitcast_convert_type(int4)`?)
 
-TPU v6e's MXU natively consumes **signed** `int4` (`jnp.int4 ∈ [-8..7]`) and `int8` (`jnp.int8 ∈ [-128..127]`). Setting $q_s = q - 8 \in [-8..7]$ shifts every unsigned nibble by $-8 \pmod{16}$, which is **bit-identical** to flipping bit 3 of each nibble — i.e. a single byte-wise `XOR 0x88`:
+On live TPU v6e-1 (Trillium) with TorchTPU `pallas.jax_op`, passing raw `jnp.int4` tensors directly is unsupported and runtime `jax.lax.bitcast_convert_type(uint8 -> int4)` breaks XLA MXU fusion (~10× slower). Instead, at load time (`fractional_q4.py:_repack_hf_u8_to_kmajor_i8`), we shift $q_s = q - 8 \in [-8..7]$ and pack each 256-element group into **K-major split-half signed `int8` `[G, 128, N_pad]`**:
+- Low nibble of byte `[g, k, n]` stores signed two's-complement $q_s[g, k, n]$ (`k ∈ [0..127]`)
+- High nibble stores signed two's-complement $q_s[g, k+128, n]$ (`k ∈ [128..255]`)
 
-$$q = 0 \mapsto 0 \oplus 8 = 8\;(-8), \quad q = 8 \mapsto 8 \oplus 8 = 0\;(0), \quad q = 15 \mapsto 15 \oplus 8 = 7\;(+7)$$
+Inside Pallas VMEM, each `[128, bn]` `int8` weight tile is DMA-loaded **once** from HBM at 4 bits/weight and unpacked in **2 VPU shift cycles**:
+```python
+w_lo = (w_p << jnp.int8(4)) >> jnp.int8(4)   # [128, bn] int8
+w_hi =  w_p >> jnp.int8(4)                    # [128, bn] int8
+w_256 = jnp.concatenate([w_lo, w_hi], axis=0) # [256, bn] int8 -> full 256×256 MXU!
+```
 
-Inside the Pallas kernel (`vllm_torchtpu/kernels/quantized_matmul/fractional_q4_kernel.py`), the repacked `uint8 [N, K/2]` tensor is reinterpreted **zero-copy** as `jnp.int4 [N, K]` via `jax.lax.bitcast_convert_type`, with zero HBM expansion.
+Additional live-profiled Pallas optimizations (`fractional_q4_kernel.py`):
+1. **Load-Time 3D Scale Pre-Packing**: `w_scale` and `w_zp_scaled = (offset + 8) * scale` are reshaped and padded once at load time to `[g_tiles, g_blk_pad, N_pad]` (`(1, 32, N)` for `G=26`, `(1, 16, N)` for `G=16`, `(6, 16, N)` for `G=78`), eliminating all 418 per-step `pad`/`reshape`/`copy-done` XLA ops.
+2. **Single-K-Tile Fast Path (`g_tiles == 1`)**: For `G=26` (`gate_up`, `qkvg`, `lm_head`, drafter) and `G=16` (`o_proj`), the entire K dimension executes in a single K-tile with zero `acc_ref` scratchpad and zero K-reduction branches.
+3. **Fused `x_scale` Epilogue**: Dynamic activation scale multiplication `acc * x_scale` runs inside Pallas `_store()` before writing BF16 to HBM, eliminating post-kernel `[M, N]` HBM roundtrips (~65 ms saved on 8K prefill).
+4. **Minor-Dim-128 `embed_tokens` Scale Padding**: Padding `[202048, 26] -> [202048, 128]` once at load time eliminates two 45 µs full-table layout copies per decode step.
 
 ### Algebraic Group-Sum Decomposition (W4A8)
 
@@ -52,19 +63,18 @@ With `vocab_size = 202,048` and `hidden_size = 6,656`, BF16 `embed_tokens` + `lm
 
 Per-step weight bytes read (52 text layers + `lm_head`):
 
-| Operator | Shape `(N, K)` | Layers | Bytes / Layer (W4+meta) | Total Weight Read |
-|---|---|---:|---:|---:|
-| `qkv_gate_proj` | `(8704, 6656)` | 52 | 30.8 MB | 1,602 MB |
-| `o_proj` | `(6656, 4096)` | 52 | 14.5 MB | 754 MB |
-| `gate_up_proj` | `(39936, 6656)` | 52 | 141.3 MB | 7,348 MB |
-| `down_proj` | `(6656, 19968)` | 52 | 70.7 MB | 3,674 MB |
-| `lm_head` | `(202048, 6656)` | 1 | 715.1 MB | 715 MB |
-| **Total** | — | **52 + 1** | — | **14.09 GB (13.12 GiB)** |
+| Operator | Shape `(N, K)` | Layers | Bytes / Layer (W4+meta) | Total Weight Read | Measured `M=16` BW | Measured `M=8192` Compute |
+|---|---|---:|---:|---:|---:|---:|
+| `qkv_gate_proj` | `(8704, 6656)` | 52 | 29.9 MB | 1,553 MB | **1,425–1,678 GB/s** | **518.7 TOPS (56.5% BF16)** |
+| `o_proj` | `(6656, 4096)` | 52 | 14.1 MB | 731 MB | **925–977 GB/s** | **581.5 TOPS (63.3% BF16)** |
+| `gate_up_proj` | `(39936, 6656)` | 52 | 137.1 MB | 7,127 MB | **1,320 GB/s** | **603.5 TOPS (65.7% BF16)** |
+| `down_proj` | `(6656, 19968)` | 52 | 68.5 MB | 3,563 MB | **1,088–1,154 GB/s** | **622.7 TOPS (67.8% BF16)** |
+| `lm_head` | `(202048, 6656)` | 1 | 693.4 MB | 693 MB | **1,364 GB/s** | — |
+| **Total** | — | **52 + 1** | — | **13.67 GB (12.73 GiB)** | **~1,300 GB/s (81% peak)** | **~605 TOPS matmul avg** |
 
 - **Decode (`M = 1..32`, HBM-bandwidth-bound)**:
-  - Theoretical HBM floor at 1,600 GB/s: `14.09 GB / 1,600 GB/s = 8.81 ms/step`
-  - At 90% sustained HBM BW (~1,440 GB/s) + ~0.5 ms attention/norms/dispatch: **~10.3 ms/step (~97–100 tok/s)**
-- **Compute-bound ridge point (INT8 MXU)**:
-  - $I_{\text{ridge}} = 1,836\text{ TOPS} / 1,600\text{ GB/s} \approx 1,148\text{ ops/byte}$
-  - At `0.53 bytes/param`, ridge batch size is $M_{\text{ridge}} \approx 1,148 \times 0.53 / 2 \approx 304$ tokens!
-  - Therefore, verifying 16–32 speculative tokens or batching `c = 8..16` requests stays almost flat in step latency while scaling throughput linearly, and prefill (`M = 2048..8192`) saturates the INT8 MXU (target **35–50% MFU**).
+  - Theoretical 100% HBM floor at 1,600 GB/s: `13.67 GB / 1,600 GB/s = 8.54 ms/step`
+  - Measured live end-to-end (`@support_torch_compile` single fused `subgraph_0`, **99.4% TPU utilization**, `0.08 ms` host gap): **`13.15 ms/step` (`76.04 tok/s`)** for `spec_k=0`; **`15.49 ms/step` (`238.54 tok/s` prose / `471.70 tok/s` code / `1,005.33 tok/s` counting)** for `spec_k=15`.
+- **Compute-bound ridge point**:
+  - BF16-equiv ridge: $918\text{ TFLOPS} / 1,600\text{ GB/s} \approx 574\text{ ops/byte}$ (`M_ridge ≈ 150`); INT8 ridge: `M_ridge ≈ 300`.
+  - Measured exact-bucket cold prefill (`4K / 8K / 16K`): **`7,388 / 7,464 / 7,335 tok/s` (`42.7% / 43.1% / 42.4%` end-to-end BF16 MFU; `46.0%` raw hardware BF16 MFU on the `8192` bucket at `100.0%` TPU utilization)**.

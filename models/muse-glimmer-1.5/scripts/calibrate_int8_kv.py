@@ -132,7 +132,10 @@ def calibrate_with_vllm(
 
     try:
         params = SamplingParams(temperature=0.0, max_tokens=64)
-        llm.generate(CALIBRATION_PROMPTS, params)
+        outputs = llm.generate(CALIBRATION_PROMPTS, params)
+        for idx, out in enumerate(outputs[:2]):
+            txt = out.outputs[0].text.strip().replace("\n", " ")[:180]
+            print(f"  [Sample {idx}] {txt}", flush=True)
     finally:
         for h in hooks:
             h.remove()

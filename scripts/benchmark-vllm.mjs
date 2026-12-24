@@ -191,7 +191,9 @@ async function oneRequest(c, model, concurrency, index) {
     ...(chat
       ? {
           messages: [{ role: "user", content: prompt }],
-          reasoning_effort: c.reasoningEffort,
+          ...(c.reasoningEffort && c.reasoningEffort !== "none"
+            ? { reasoning_effort: c.reasoningEffort }
+            : {}),
           ...(c.chatTemplateKwargs ? { chat_template_kwargs: c.chatTemplateKwargs } : {}),
         }
       : { prompt }),

@@ -13,7 +13,7 @@ TMP_TAR="$(mktemp /tmp/vllm-tpu-sync-XXXXXX.tar.gz)"
 trap 'rm -f "$TMP_TAR"' EXIT
 
 colab_ssh() {
-  "$UVX_BIN" --from google-colab-cli colab --auth=oauth2 ssh -s "$SESSION" -- "$@"
+  "$UVX_BIN" --from google-colab-cli colab --auth=oauth2 ssh --force -s "$SESSION" -- "$@"
 }
 
 echo "=== Packaging local vllm-tpu main + worktree patches ==="
@@ -54,8 +54,7 @@ tar -C "$STAGE_DIR" -czf "$TMP_TAR" .
 SIZE_KB="$(du -k "$TMP_TAR" | awk '{print $1}')"
 echo "Bundle size: ${SIZE_KB} KB -> syncing to session '${SESSION}:${REMOTE_ROOT}'"
 
-colab_ssh "mkdir -p '${REMOTE_ROOT}'"
-base64 "$TMP_TAR" | colab_ssh "base64 -d > /tmp/vllm-tpu-sync.tar.gz && \
+base64 "$TMP_TAR" | colab_ssh "mkdir -p '${REMOTE_ROOT}' && base64 -d > /tmp/vllm-tpu-sync.tar.gz && \
   mkdir -p /tmp/vllm-tpu-unpack && \
   tar -xzf /tmp/vllm-tpu-sync.tar.gz -C /tmp/vllm-tpu-unpack && \
   cp -a /tmp/vllm-tpu-unpack/main/. '${REMOTE_ROOT}/' && \

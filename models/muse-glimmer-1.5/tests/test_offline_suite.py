@@ -21,8 +21,16 @@ import random
 import sys
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
-VLLM_WT = os.path.join(REPO_ROOT, "tmp", "vllm-wt")
-TORCHTPU_WT = os.path.join(REPO_ROOT, "tmp", "vllm-torchtpu-wt")
+VLLM_WT = (
+    os.path.join(REPO_ROOT, "tmp", "vllm-wt")
+    if os.path.isdir(os.path.join(REPO_ROOT, "tmp", "vllm-wt"))
+    else os.path.join(REPO_ROOT, "src", "vllm")
+)
+TORCHTPU_WT = (
+    os.path.join(REPO_ROOT, "tmp", "vllm-torchtpu-wt")
+    if os.path.isdir(os.path.join(REPO_ROOT, "tmp", "vllm-torchtpu-wt"))
+    else os.path.join(REPO_ROOT, "src", "vllm-torchtpu")
+)
 
 
 def test_syntax() -> None:
@@ -38,6 +46,7 @@ def test_syntax() -> None:
         os.path.join(VLLM_WT, "vllm/v1/core/sched/tpu_spec_control.py"),
         os.path.join(VLLM_WT, "vllm/v1/core/sched/output.py"),
         os.path.join(VLLM_WT, "vllm/v1/core/sched/scheduler.py"),
+        os.path.join(VLLM_WT, "vllm/v1/core/sched/async_scheduler.py"),
         os.path.join(
             TORCHTPU_WT,
             "src/vllm_torchtpu/kernels/quantized_matmul/fractional_q4_kernel.py",
@@ -52,6 +61,17 @@ def test_syntax() -> None:
         os.path.join(TORCHTPU_WT, "src/vllm_torchtpu/layers/core/quant_methods.py"),
         os.path.join(TORCHTPU_WT, "src/vllm_torchtpu/platforms/tpu_platform.py"),
         os.path.join(TORCHTPU_WT, "src/vllm_torchtpu/layers/adapter/attention.py"),
+        os.path.join(TORCHTPU_WT, "src/vllm_torchtpu/layers/adapter/cp_attention.py"),
+        os.path.join(
+            TORCHTPU_WT,
+            "src/vllm_torchtpu/kernels/experimental/batched_rpa/utils.py",
+        ),
+        os.path.join(
+            TORCHTPU_WT,
+            "src/vllm_torchtpu/kernels/ragged_paged_attention/v3/kernel.py",
+        ),
+        os.path.join(TORCHTPU_WT, "src/vllm_torchtpu/offload/raiden_connector.py"),
+        os.path.join(TORCHTPU_WT, "src/vllm_torchtpu/offload/raiden_store.py"),
         os.path.join(TORCHTPU_WT, "src/vllm_torchtpu/kv_cache_spec_normalizer.py"),
         os.path.join(TORCHTPU_WT, "src/vllm_torchtpu/spec_decode/dflash.py"),
         os.path.join(TORCHTPU_WT, "src/vllm_torchtpu/spec_decode/tree_dflash2.py"),

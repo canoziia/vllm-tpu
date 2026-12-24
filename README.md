@@ -26,19 +26,21 @@ Exact pinned upstream and patched commit SHAs live in [`manifests/vllm.env`](man
 ## Key Features
 
 - **Custom Pallas TPU W4A8 & W4A16 `fractional_q4` Kernels**:
-  - Byte-wise `weight_packed ^ 0x88` converts Meta's unsigned `uint4` (`q ∈ [0..15]`) into signed two's-complement `int4` (`q_s = q - 8 ∈ [-8..7]`) with zero unpack overhead via `jax.lax.bitcast_convert_type(..., jnp.int4)`.
-  - Algebraic group-sum decomposition folds the fractional zero-point offset `(offset + 8) * scale` into a single `int8 × int4 → int32` MXU matmul per `group_size=256` block (`max_err ≈ 1.2e-13` vs exact dequantization).
-  - Keeps `embed_tokens` and `lm_head` packed 4-bit in HBM (~4 GB HBM saved).
+  - Repacks Meta's unsigned `uint4` (`q ∈ [0..15]`) once at load time into **K-major split-half signed `int8` `[G, 128, N_pad]`** (`q_s = q - 8 ∈ [-8..7]`), avoiding XLA's slow runtime `bitcast_convert_type(uint8 → int4)` fallback. Inside Pallas VMEM, each byte unpacks in 2 VPU shift cycles (`(w_p << 4) >> 4`, `w_p >> 4`) into a full `[256, bn]` INT8 MXU tile.
+  - Pre-packs `w_scale` and `w_zp_scaled = (offset + 8) * scale` at load time into 3D `[g_tiles, g_blk_pad, N_pad]` blocks, uses a zero-scratchpad single-K-tile path for `G ∈ {16, 26}`, and fuses per-token `x_scale` rescaling inside Pallas `_store()` (**1,320–1,680 GB/s** decode HBM BW, **569–623 TOPS** prefill matmul compute).
+  - Keeps `embed_tokens` (with minor-dim-128 scale padding) and `lm_head` (`N` padded once to 204,800) packed 4-bit in HBM (~4 GB HBM saved).
+- **Fused Single-Graph `@support_torch_compile` Execution (99.4–100.0% TPU Utilization)**:
+  - All 52 Muse Glimmer layers compile into one single AOT-cached XLA module (`subgraph_0`) across 11 token buckets (`[8..8192]`), boosting single-stream decode from `8.6 tok/s` eager (406 graph launches/step) to **`76.0 tok/s` (`13.15 ms/step`)** with `0.08 ms` host dispatch gap.
 - **Hybrid Mixed-Precision KV Cache (`--kv-cache-dtype int8_swa_bf16`)**:
-  - **13 Global NoPE layers** (`3, 7, ..., 51`) stored in calibrated static **INT8** (`512 B/tok/layer` in `NHD` layout with `kv_packing=4` for `num_kv_heads=2, head_dim=128` — exact 2.0× compression).
+  - **13 Global NoPE layers** (`3, 7, ..., 51`) stored in calibrated static **INT8** (`512 B/tok/layer` in `NHD` layout with `kv_packing=4` for `num_kv_heads=2, head_dim=128` — exact 2.0× compression, `rel_l2 = 0.0043` prefill / `0.0049` decode in Mosaic RPA v3).
   - **39 SWA-2048 RoPE layers** kept in **BF16** (bounded 2048-token window, zero quantization drift).
 - **Zero-Restart Runtime Speculative Decoding Controls (`vllm_xargs`)**:
-  - `spec_k=0` disables speculation cleanly (`skip_drafts=True` skips drafter forward completely).
-  - `spec_k=1..15` clamps draft depth per request on the fly.
-  - `tree_dflash2=true` + `tree_size=16..64` toggles Tree-DFlash2 beam drafting + `CACHE_ONLY` prefix & local ancestor-masked attention merge without restarting vLLM.
-  - Fused `fractional_q4` draft context-KV projection runs all 5 drafter layers' K/V in one single W4A16 Pallas GEMM (3× less traffic than 5 QKV projections).
+  - `spec_k=0` disables speculation cleanly (`skip_drafts=True` skips drafter forward completely): **`76.0 tok/s` (`13.15 ms/step`)**.
+  - `spec_k=1..15` clamps draft depth per request on the fly: **`spec_k=15`** hits **`238.5 tok/s` prose / `471.7 tok/s` code / `1,005.3 tok/s` counting** at `c=1` (`15.49 ms/step`), while **`spec_k=4`** wins high concurrency (**`1,600.4 tok/s`** aggregate at `c=32`).
+  - `tree_dflash2=true` + `tree_size=16..64` toggles compiled Tree-DFlash2 beam drafting + `CACHE_ONLY` prefix & local ancestor-masked attention merge without restarting vLLM.
+  - Fused `fractional_q4` draft context-KV projection runs all 5 drafter layers' K/V in one single W4A16 Pallas GEMM (`0.17 ms/step`).
 - **Host-RAM KV Cache Offloading (LMCache Equivalent on TPU)**:
-  - Native `TPURaidenOffloadingConnector` offloads evicted KV blocks to Colab Host RAM for fast multi-turn / shared-prefix TTFT reuse.
+  - Native `TPURaidenOffloadingConnector` (16 GiB Host-RAM pool across all 57 heterogeneous layers) restores evicted 13.2K-token prefixes in **`88.9 ms`** vs `2,109.4 ms` cold prefill (**23.74× speedup**; `48.2 ms` warm HBM = **43.73×**).
 - **Operator-Level MFU Profiling, Benchmarks & Monitoring**:
   - Kernel microbenchmark & autotuner: [`models/muse-glimmer-1.5/scripts/bench_w4a8_kernel.py`](models/muse-glimmer-1.5/scripts/bench_w4a8_kernel.py)
   - XProf per-operator MFU & HBM-BW analyzer: [`scripts/profile-tpu-ops.py`](scripts/profile-tpu-ops.py)

@@ -1,0 +1,101 @@
+{
+  "model": "meta-models/Muse-Glimmer-1.5-30B-INT4",
+  "percentile": 99.99,
+  "global_layer_indices": [
+    3,
+    7,
+    11,
+    15,
+    19,
+    23,
+    27,
+    31,
+    35,
+    39,
+    43,
+    47,
+    51
+  ],
+  "default_k_scale": 0.0398622,
+  "default_v_scale": 0.0444492,
+  "layers": {
+    "model.layers.3.self_attn.attn": {
+      "k_scale": 0.0322343,
+      "v_scale": 0.0841535,
+      "k_p_absmax": 4.09375,
+      "v_p_absmax": 10.6875
+    },
+    "model.layers.7.self_attn.attn": {
+      "k_scale": 0.0436229,
+      "v_scale": 0.0604433,
+      "k_p_absmax": 5.54011,
+      "v_p_absmax": 7.6763
+    },
+    "model.layers.11.self_attn.attn": {
+      "k_scale": 0.0317421,
+      "v_scale": 0.0336225,
+      "k_p_absmax": 4.03125,
+      "v_p_absmax": 4.27005
+    },
+    "model.layers.15.self_attn.attn": {
+      "k_scale": 0.0371555,
+      "v_scale": 0.0531496,
+      "k_p_absmax": 4.71875,
+      "v_p_absmax": 6.75
+    },
+    "model.layers.19.self_attn.attn": {
+      "k_scale": 0.0398622,
+      "v_scale": 0.0291144,
+      "k_p_absmax": 5.0625,
+      "v_p_absmax": 3.69753
+    },
+    "model.layers.23.self_attn.attn": {
+      "k_scale": 0.0501087,
+      "v_scale": 0.0423228,
+      "k_p_absmax": 6.3638,
+      "v_p_absmax": 5.375
+    },
+    "model.layers.27.self_attn.attn": {
+      "k_scale": 0.051743,
+      "v_scale": 0.0423228,
+      "k_p_absmax": 6.57136,
+      "v_p_absmax": 5.375
+    },
+    "model.layers.31.self_attn.attn": {
+      "k_scale": 0.0504429,
+      "v_scale": 0.0353449,
+      "k_p_absmax": 6.40625,
+      "v_p_absmax": 4.4888
+    },
+    "model.layers.35.self_attn.attn": {
+      "k_scale": 0.0413386,
+      "v_scale": 0.0319882,
+      "k_p_absmax": 5.25,
+      "v_p_absmax": 4.0625
+    },
+    "model.layers.39.self_attn.attn": {
+      "k_scale": 0.0389477,
+      "v_scale": 0.0444492,
+      "k_p_absmax": 4.94636,
+      "v_p_absmax": 5.64505
+    },
+    "model.layers.43.self_attn.attn": {
+      "k_scale": 0.0450111,
+      "v_scale": 0.0856299,
+      "k_p_absmax": 5.71641,
+      "v_p_absmax": 10.875
+    },
+    "model.layers.47.self_attn.attn": {
+      "k_scale": 0.0291585,
+      "v_scale": 0.0905512,
+      "k_p_absmax": 3.70312,
+      "v_p_absmax": 11.5
+    },
+    "model.layers.51.self_attn.attn": {
+      "k_scale": 0.0284203,
+      "v_scale": 0.0533075,
+      "k_p_absmax": 3.60938,
+      "v_p_absmax": 6.77005
+    }
+  }
+}

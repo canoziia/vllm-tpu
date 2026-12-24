@@ -23,12 +23,22 @@ import urllib.request
 from typing import Any
 
 
+_API_KEY: str | None = None
+
+
+def _headers() -> dict[str, str]:
+    h = {"Content-Type": "application/json"}
+    if _API_KEY:
+        h["Authorization"] = f"Bearer {_API_KEY}"
+    return h
+
+
 def post_json(url: str, payload: dict[str, Any], timeout: float = 180.0) -> tuple[dict, float]:
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
         data=data,
-        headers={"Content-Type": "application/json"},
+        headers=_headers(),
         method="POST",
     )
     t0 = time.perf_counter()
@@ -39,7 +49,8 @@ def post_json(url: str, payload: dict[str, Any], timeout: float = 180.0) -> tupl
 
 
 def get_model_name(base_url: str) -> str:
-    with urllib.request.urlopen(f"{base_url}/v1/models", timeout=30) as resp:
+    req = urllib.request.Request(f"{base_url}/v1/models", headers=_headers())
+    with urllib.request.urlopen(req, timeout=30) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     return data["data"][0]["id"]
 
@@ -62,7 +73,9 @@ def run_completion(
         payload["vllm_xargs"] = vllm_xargs
     body, elapsed = post_json(f"{base_url}/v1/chat/completions", payload)
     msg = body["choices"][0]["message"]
-    text = (msg.get("reasoning_content") or "") + (msg.get("content") or "")
+    reasoning = msg.get("reasoning") or msg.get("reasoning_content") or ""
+    content = msg.get("content") or ""
+    text = reasoning + content
     out_tokens = body.get("usage", {}).get("completion_tokens", 0)
     return text, out_tokens, elapsed
 
@@ -103,22 +116,37 @@ def check_parity(base_url: str, model: str, max_tokens: int) -> bool:
             if not exact and ratio < 0.95:
                 all_ok = False
         print(f"  {label:28s}: {tok:4d} tok in {dt:5.2f}s ({tps:6.1f} tok/s) -> {match_str}")
+        if label.startswith("spec_k=0") or match_str.startswith("DIFF"):
+            print(f"    preview: {text[:180]!r}")
     return all_ok
 
 
 def check_coherence_and_json(base_url: str, model: str) -> bool:
     print("\n=== 2. Factual Coherence & Structured JSON Check ===")
-    text, tok, dt = run_completion(
-        base_url,
-        model,
-        (
-            "Return ONLY a valid JSON object with keys 'capital_of_france', "
-            "'primes_under_10' (list of ints), and 'sum_1_to_100' (int). No markdown."
-        ),
-        max_tokens=96,
-        vllm_xargs={"spec_k": 15},
-    )
-    print(f"  Raw output ({tok} tok, {dt:.2f}s): {text.strip()[:200]}")
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": [
+            {
+                "role": "user",
+                "content": (
+                    "Return ONLY a valid JSON object with keys 'capital_of_france', "
+                    "'primes_under_10' (list of ints), and 'sum_1_to_100' (int). No markdown."
+                ),
+            }
+        ],
+        "temperature": 0.0,
+        "seed": 42,
+        "max_tokens": 512,
+        "reasoning_effort": "low",
+        "vllm_xargs": {"spec_k": 15},
+    }
+    body, dt = post_json(f"{base_url}/v1/chat/completions", payload)
+    msg = body["choices"][0]["message"]
+    content = msg.get("content") or ""
+    reasoning = msg.get("reasoning") or msg.get("reasoning_content") or ""
+    text = content or reasoning
+    tok = body.get("usage", {}).get("completion_tokens", 0)
+    print(f"  Raw output ({tok} tok, {dt:.2f}s): {text.strip()[:220]}")
     try:
         # Extract JSON block if wrapped.
         start = text.find("{")
@@ -155,18 +183,25 @@ def check_prefix_cache(base_url: str, model: str) -> bool:
 
 
 def main() -> int:
+    global _API_KEY
     parser = argparse.ArgumentParser(description="Verify Muse Glimmer 1.5 E2E quality on TPU.")
     parser.add_argument("--base-url", default="http://127.0.0.1:8000")
+    parser.add_argument("--api-key", default="tpu-local-key")
     parser.add_argument("--model", default=None)
     parser.add_argument("--max-tokens", type=int, default=128)
     args = parser.parse_args()
 
-    model = args.model or get_model_name(args.base_url)
-    print(f"Target server: {args.base_url}  model={model}")
+    _API_KEY = args.api_key or None
+    base_url = args.base_url.rstrip("/")
+    if base_url.endswith("/v1"):
+        base_url = base_url[:-3]
 
-    ok1 = check_parity(args.base_url, model, args.max_tokens)
-    ok2 = check_coherence_and_json(args.base_url, model)
-    ok3 = check_prefix_cache(args.base_url, model)
+    model = args.model or get_model_name(base_url)
+    print(f"Target server: {base_url}  model={model}")
+
+    ok1 = check_parity(base_url, model, args.max_tokens)
+    ok2 = check_coherence_and_json(base_url, model)
+    ok3 = check_prefix_cache(base_url, model)
 
     print("\n=== Summary ===")
     print(f"  Greedy parity across spec_k/tree: {'PASS' if ok1 else 'FAIL'}")
