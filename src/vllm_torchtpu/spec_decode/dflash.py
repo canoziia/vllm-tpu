@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import functools
+import os
 import time
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -564,10 +565,16 @@ class DFlashProposer:
 
         A most-model-len chunk holds up to num_reqs_most_model_len requests
         (> num_reqs_max_model_len), and the EP-DP lockstep bucket is sized
-        from the DP-wide max of the same per-chunk counts.
+        from the DP-wide max of the same per-chunk counts. When adaptive
+        speculative cutoff (`VLLM_TPU_SPEC_MAX_CONCURRENCY`) is active, draft
+        buckets and transient HBM reserves stay bounded to that cap.
         """
         runner = self.runner
-        return max(runner.num_reqs_max_model_len, runner.num_reqs_most_model_len or 0)
+        cap = max(runner.num_reqs_max_model_len, runner.num_reqs_most_model_len or 0)
+        spec_max_c = int(os.environ.get("VLLM_TPU_SPEC_MAX_CONCURRENCY", "0"))
+        if spec_max_c > 0:
+            cap = min(cap, spec_max_c)
+        return cap
 
     def _draft_token_paddings(self) -> list[int]:
         """Draft-forward buckets: the runner's token buckets, doubled past

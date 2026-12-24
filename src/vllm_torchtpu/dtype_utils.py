@@ -30,6 +30,8 @@ TPU_STR_DTYPE_TO_TORCH_DTYPE: dict[str, torch.dtype] = {
     "fp8_ds_mla": torch.uint8,
     "int8": torch.int8,
     "int8_swa_bf16": torch.bfloat16,
+    "int4": torch.int16,
+    "int4_swa_bf16": torch.bfloat16,
     "uint8": torch.uint8,
 }
 _BUILTIN_KV_CACHE_DTYPES = frozenset(TPU_STR_DTYPE_TO_TORCH_DTYPE) | {"auto"}
@@ -49,6 +51,8 @@ def resolve_layer_kv_cache_dtype(
     """
     if cache_dtype_str.lower().strip() == "int8_swa_bf16":
         return torch.bfloat16 if sliding_window is not None else torch.int8
+    if cache_dtype_str.lower().strip() == "int4_swa_bf16":
+        return torch.bfloat16 if sliding_window is not None else torch.int16
     if sliding_window is not None and sliding_window_cache_dtype:
         sw_norm = sliding_window_cache_dtype.lower().strip()
         if sw_norm != "auto" and sw_norm in TPU_STR_DTYPE_TO_TORCH_DTYPE:

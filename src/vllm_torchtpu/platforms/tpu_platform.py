@@ -1920,10 +1920,12 @@ class TpuPlatform(Platform):
             "auto",
             "bfloat16",
             "int8",
+            "int4",
             "fp8",
             "fp8_e4m3",
             "fp8_e5m2",
             "int8_swa_bf16",
+            "int4_swa_bf16",
             "fp8_swa_bf16",
         }
         if kv_cache_dtype in supported:

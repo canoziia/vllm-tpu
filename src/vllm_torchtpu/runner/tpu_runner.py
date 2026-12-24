@@ -6563,10 +6563,12 @@ class TPUModelRunner(GPUModelRunner):
             # indexes its own block_tables and 4D/5D layout spec.
             from vllm_torchtpu.spec_decode.tree_dflash2 import (
                 _get_tree_kv_compact_4d_op,
+                _get_tree_kv_compact_int4_op,
                 _get_tree_kv_compact_op,
             )
 
             _get_tree_kv_compact_op()
+            _get_tree_kv_compact_int4_op()
             unique_kvs: list[torch.Tensor] = []
             unique_kv_specs: list[tuple[tuple[int, ...], int] | None] = []
             kv_id_to_idx: dict[int, int] = {}
@@ -7434,6 +7436,13 @@ class TPUModelRunner(GPUModelRunner):
                 vllm_config=self.vllm_config, model_config=self.model_config
             )
         validate_online_fp8(model, self.vllm_config.quant_config)
+        offload_fn = getattr(model, "maybe_offload_vision_tower", None)
+        if callable(offload_fn) and offload_fn():
+            synchronize_device()
+            logger.info(
+                "Offloaded vision tower weights to host CPU RAM "
+                "(VLLM_TPU_OFFLOAD_VISION=1)."
+            )
         self.model = model
         if self.model_adapter is not None:
             self.model_adapter.bind_model(model)
@@ -8527,6 +8536,26 @@ class TPUModelRunner(GPUModelRunner):
                 k = min(k, int(block_size) - 1)
         return k
 
+    def _effective_max_spec_reqs(self) -> int:
+        max_reqs = self.max_num_reqs
+        spec_max_c = int(os.environ.get("VLLM_TPU_SPEC_MAX_CONCURRENCY", "0"))
+        if spec_max_c > 0:
+            # Round up to the smallest compiled request bucket (e.g. 8 on TPU)
+            # so c <= 4 requests still precompile the num_reqs=8 verify bucket.
+            padded_cap = min(
+                (p for p in self.num_reqs_paddings if p >= spec_max_c),
+                default=self.max_num_reqs,
+            )
+            max_reqs = min(max_reqs, padded_cap)
+        return max_reqs
+
+    def _effective_raw_max_spec_reqs(self) -> int:
+        max_reqs = self.max_num_reqs
+        spec_max_c = int(os.environ.get("VLLM_TPU_SPEC_MAX_CONCURRENCY", "0"))
+        if spec_max_c > 0:
+            max_reqs = min(max_reqs, spec_max_c)
+        return max_reqs
+
     def _spec_verify_bucket_reachable(self, num_tokens: int, num_reqs: int) -> bool:
         """Whether a spec-decode verify step can land in this bucket pair.
 
@@ -8538,13 +8567,16 @@ class TPUModelRunner(GPUModelRunner):
         num_tokens]. E.g. with K=3, num_reqs=8 covers at most 32 positions, so
         padded_logits_length=768 never pairs with it.
         """
+        max_spec_reqs = self._effective_max_spec_reqs()
+        if num_reqs > max_spec_reqs:
+            return False
         k = self._effective_linear_spec_k()
         tokens_paddings = sorted(self.num_tokens_paddings)
         idx = bisect.bisect_left(tokens_paddings, num_tokens)
         prev_num_tokens = tokens_paddings[idx - 1] if idx > 0 else 0
         idx = bisect.bisect_left(self.num_reqs_paddings, num_reqs)
         prev_num_reqs = self.num_reqs_paddings[idx - 1] if idx > 0 else 0
-        max_positions = num_reqs * (k + 1)
+        max_positions = min(num_reqs, self._effective_raw_max_spec_reqs()) * (k + 1)
         return prev_num_reqs < num_tokens and prev_num_tokens < max_positions
 
     def _max_spec_verify_len(self) -> int:
@@ -8555,9 +8587,10 @@ class TPUModelRunner(GPUModelRunner):
         do, hence the min.
         """
         k = self._effective_linear_spec_k()
+        raw_max_spec_reqs = self._effective_raw_max_spec_reqs()
         return _get_padded_token_len(
             self.num_tokens_paddings,
-            min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
+            min(raw_max_spec_reqs * (k + 1), self.num_tokens_paddings[-1]),
         )
 
     @contextlib.contextmanager
@@ -8762,8 +8795,9 @@ class TPUModelRunner(GPUModelRunner):
         _precompile_rejection_sampler(), so it has none either."""
         if self.speculative_config is None or self._mtp_prefill_only:
             return []
-        max_target_rows = (
-            self.structured_decoding_manager.target_grammar_bitmask_cpu.shape[0]
+        max_target_rows = min(
+            self.structured_decoding_manager.target_grammar_bitmask_cpu.shape[0],
+            self._max_spec_verify_len(),
         )
         return [n for n in self.num_tokens_paddings if n <= max_target_rows]
 

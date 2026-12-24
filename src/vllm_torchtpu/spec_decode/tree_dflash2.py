@@ -580,6 +580,50 @@ def compute_4d_pool_compact_spec(
     return native_5d_shape, table_scale
 
 
+_TREE_KV_COMPACT_INT4_OP = None
+
+
+def _get_tree_kv_compact_int4_op():
+    """Donated in-place JAX custom op for packed INT4 Global KV pages (136, 1, 1, 128)."""
+    global _TREE_KV_COMPACT_INT4_OP
+    if _TREE_KV_COMPACT_INT4_OP is not None:
+        return _TREE_KV_COMPACT_INT4_OP
+    import jax
+    import jax.numpy as jnp
+    from torch.tpu import pallas
+
+    def _jax_compact_int4(kv_cache, src_pages, src_offs, dst_pages, dst_offs):
+        gathered_data = kv_cache[src_pages, src_offs]
+        out = kv_cache.at[dst_pages, dst_offs].set(gathered_data)
+        meta_rows = jnp.arange(128, 136, dtype=jnp.int32)
+        sp = src_pages[:, :, None]
+        so = src_offs[:, :, None]
+        dp = dst_pages[:, :, None]
+        do = dst_offs[:, :, None]
+        mr = meta_rows[None, None, :]
+        gathered_meta = out[sp, mr, 0, 0, so]
+        out = out.at[dp, mr, 0, 0, do].set(gathered_meta)
+        return out
+
+    _jax_compact_int4.__annotations__ = {
+        "kv_cache": jax.Array,
+        "src_pages": jax.Array,
+        "src_offs": jax.Array,
+        "dst_pages": jax.Array,
+        "dst_offs": jax.Array,
+        "return": jax.Array,
+    }
+
+    op = pallas.jax_op(
+        "pallas::tree_kv_compact_int4",
+        _jax_compact_int4,
+        donate_argnums=(0,),
+    )
+    op.register_fake(lambda kv_cache, *args: torch.empty_like(kv_cache))
+    _TREE_KV_COMPACT_INT4_OP = op
+    return op
+
+
 def compact_tree_kv_cache_5d(
     kv_cache: torch.Tensor,
     block_tables: torch.Tensor,
@@ -596,7 +640,12 @@ def compact_tree_kv_cache_5d(
     if kv_cache.ndim == 4 and compact_4d_spec is None:
         return
     num_reqs, compact_len = accepted_path_idx.shape
-    page_size = int(kv_cache.shape[1])
+    is_int4_global = (
+        kv_cache.ndim == 5
+        and kv_cache.dtype == torch.int16
+        and int(kv_cache.shape[1]) == 136
+    )
+    page_size = 128 if is_int4_global else int(kv_cache.shape[1])
     if block_tables.ndim == 1:
         max_blocks = block_tables.shape[0] // max(1, prefix_lens.shape[0])
         bt_2d = block_tables.view(-1, max_blocks)
@@ -646,7 +695,7 @@ def compact_tree_kv_cache_5d(
         return
 
     if kv_cache.device.type == "tpu":
-        op = _get_tree_kv_compact_op()
+        op = _get_tree_kv_compact_int4_op() if is_int4_global else _get_tree_kv_compact_op()
         new_kv = op(
             kv_cache,
             src_pages.to(torch.int32),
@@ -660,6 +709,15 @@ def compact_tree_kv_cache_5d(
     # Read all winning rows before writing back (safe under arbitrary permutations).
     gathered = kv_cache[src_pages, src_offs].clone()
     kv_cache[dst_pages, dst_offs] = gathered
+    if is_int4_global:
+        meta_rows = torch.arange(128, 136, device=kv_cache.device, dtype=torch.long)
+        sp = src_pages[:, :, None]
+        so = src_offs[:, :, None]
+        dp = dst_pages[:, :, None]
+        do = dst_offs[:, :, None]
+        mr = meta_rows[None, None, :]
+        gathered_meta = kv_cache[sp, mr, 0, 0, so].clone()
+        kv_cache[dp, mr, 0, 0, do] = gathered_meta
 
 
 def compact_tree_aux_hidden(

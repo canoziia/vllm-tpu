@@ -600,12 +600,21 @@ class KVCacheManager:
                     # imply, with no other signal that it did. Take the backend
                     # off this layer so it always matches the dimensions below.
                     assert backend_cls is not None
+                    from vllm_torchtpu.dtype_utils import resolve_layer_kv_cache_dtype
+
+                    layer_dtype = resolve_layer_kv_cache_dtype(
+                        self.runner.cache_config.cache_dtype,
+                        attn_module.sliding_window,
+                        self.runner.kv_cache_dtype,
+                        getattr(attn_module, "kv_cache_torch_dtype", None),
+                        getattr(self.runner.cache_config, "sliding_window_cache_dtype", None),
+                    )
                     _warn_if_kv_cache_is_padded(
                         cast("type[_TpuKVCacheBackend]", backend_cls),
                         attn_block_size,
                         attn_module.num_kv_heads,
                         attn_module.head_size,
-                        self.runner.kv_cache_dtype,
+                        layer_dtype,
                     )
                     impl = attn_module.impl
                     if (
@@ -670,15 +679,6 @@ class KVCacheManager:
                         )
                         dcp_replicated_layers.add(layer_name)
                         continue
-                    from vllm_torchtpu.dtype_utils import resolve_layer_kv_cache_dtype
-
-                    layer_dtype = resolve_layer_kv_cache_dtype(
-                        self.runner.cache_config.cache_dtype,
-                        attn_module.sliding_window,
-                        self.runner.kv_cache_dtype,
-                        getattr(attn_module, "kv_cache_torch_dtype", None),
-                        getattr(self.runner.cache_config, "sliding_window_cache_dtype", None),
-                    )
                     page_size_padded: int | None
                     if subpage_packing:
                         # vLLM unifies the pages by rescaling `block_size`.

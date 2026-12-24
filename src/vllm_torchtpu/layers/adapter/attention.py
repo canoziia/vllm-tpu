@@ -485,6 +485,37 @@ def _pallas_rpa_kernel_default(
     for lowest fixed latency, while medium/large batches (`M >= 64`, including
     `c=64/128` decode and `4K/8K` prefill) dispatch to `batched_rpa`.
     """
+    import jax.numpy as jnp
+
+    if (
+        kv_cache.dtype == jnp.int16
+        and kv_cache.ndim == 5
+        and kv_cache.shape[1] == 136
+        and not kv_update_only
+    ):
+        if kv_cache.shape[0] == 0:
+            return kv_cache, jnp.zeros_like(query)
+        from vllm_torchtpu.kernels.ragged_paged_attention.int4_global_kv import (
+            int4_global_ragged_paged_attention,
+        )
+
+        bq = 32 if query.shape[0] <= 32 else 64
+        out, new_kv = int4_global_ragged_paged_attention(
+            query,
+            key,
+            value,
+            kv_cache,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            sm_scale=1.0 if sm_scale is None else float(sm_scale),
+            soft_cap=soft_cap,
+            skip_kv_update=skip_kv_update,
+            bq_prefill=bq,
+        )
+        return new_kv, out
+
     use_hybrid_batched = (
         os.environ.get("VLLM_TPU_HYBRID_BATCHED_RPA", "1") == "1"
         and not kv_update_only
@@ -571,6 +602,37 @@ def _pallas_rpa_kernel_tree(
     block_major: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Single-pass tree-masked Pallas RPA entry for Tree-DFlash2 verification."""
+    import jax.numpy as jnp
+
+    if (
+        kv_cache.dtype == jnp.int16
+        and kv_cache.ndim == 5
+        and kv_cache.shape[1] == 136
+    ):
+        if kv_cache.shape[0] == 0:
+            return kv_cache, jnp.zeros_like(query)
+        from vllm_torchtpu.kernels.ragged_paged_attention.int4_global_kv import (
+            int4_global_ragged_paged_attention,
+        )
+
+        out, new_kv = int4_global_ragged_paged_attention(
+            query,
+            key,
+            value,
+            kv_cache,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            tree_ancestor_bits=tree_ancestor_bits,
+            tree_depths=tree_depths,
+            sm_scale=1.0 if sm_scale is None else float(sm_scale),
+            soft_cap=soft_cap,
+            skip_kv_update=skip_kv_update,
+            bq_prefill=32,
+        )
+        return new_kv, out
+
     return _pallas_rpa_kernel_impl(
         kv_cache,
         query,
@@ -800,6 +862,8 @@ class PallasAttentionBackend(AttentionBackend):
         "fp8_e5m2",
         "int8",
         "int8_swa_bf16",
+        "int4",
+        "int4_swa_bf16",
     ]
 
     @staticmethod
@@ -842,6 +906,14 @@ class PallasAttentionBackend(AttentionBackend):
             num_kv_heads_x2 = num_kv_heads if use_hd64 else num_kv_heads * 2
             return (num_blocks, block_size, num_kv_heads_x2, 1, padded_head_size)
         kv_dtype = _resolve_kv_cache_dtype(cache_dtype_str)
+        if kv_dtype == torch.int16:
+            from vllm_torchtpu.kernels.ragged_paged_attention.int4_global_kv import (
+                get_int4_kv_cache_shape,
+            )
+
+            return get_int4_kv_cache_shape(
+                num_blocks, block_size, num_kv_heads, padded_head_size
+            )
         kv_packing = get_dtype_packing(kv_dtype)
 
         num_kv_heads_x2 = num_kv_heads if use_hd64 else num_kv_heads * 2
@@ -1179,6 +1251,13 @@ class PallasAttentionBackendImpl(AttentionImpl):
             # Global (non-SWA) layers use INT8 KV; SWA layers keep BF16.
             if sliding_window is None:
                 self.kv_cache_quantized_dtype = torch.int8
+        elif kv_dtype_norm == "int4_swa_bf16":
+            # Global (non-SWA) layers use packed asymmetric INT4 KV (int16 container);
+            # SWA layers keep BF16.
+            if sliding_window is None:
+                self.kv_cache_quantized_dtype = torch.int16
+        elif kv_dtype_norm == "int4":
+            self.kv_cache_quantized_dtype = torch.int16
         elif _is_fp8_kv_cache_dtype(kv_dtype_norm):
             self.kv_cache_quantized_dtype = TPU_STR_DTYPE_TO_TORCH_DTYPE[kv_dtype_norm]
 
@@ -1693,7 +1772,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
         """Single-pass tree-masked Pallas RPA for Tree-DFlash2 verification."""
         if self.rpa_tree_kernel is None:
             k_scale = v_scale = None
-            if self.kv_cache_quantized_dtype:
+            if (
+                self.kv_cache_quantized_dtype
+                and self.kv_cache_quantized_dtype != torch.int16
+            ):
                 if (
                     self._resolved_k_scale is not None
                     and self._resolved_v_scale is not None
@@ -1868,7 +1950,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
         parameters are bound into the compiled op.
         """
         q_scale = k_scale = v_scale = None
-        if self.kv_cache_quantized_dtype:
+        if (
+            self.kv_cache_quantized_dtype
+            and self.kv_cache_quantized_dtype != torch.int16
+        ):
             k_scale_value, v_scale_value = _resolve_int8_kv_scales(
                 layer, self.kv_cache_quantized_dtype
             )
@@ -1897,7 +1982,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
             # (`enable_sharded_draft_dcp`): no RPA kernel runs for it.
             return
         q_scale = k_scale = v_scale = None
-        if self.kv_cache_quantized_dtype:
+        if (
+            self.kv_cache_quantized_dtype
+            and self.kv_cache_quantized_dtype != torch.int16
+        ):
             k_scale_value, v_scale_value = _resolve_int8_kv_scales(
                 layer, self.kv_cache_quantized_dtype
             )
@@ -2194,7 +2282,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
             query = torch.nn.functional.pad(query, (0, pad_size))
             key = torch.nn.functional.pad(key, (0, pad_size))
             value = torch.nn.functional.pad(value, (0, pad_size))
-        if self.kv_cache_quantized_dtype:
+        if (
+            self.kv_cache_quantized_dtype
+            and self.kv_cache_quantized_dtype != torch.int16
+        ):
             if (
                 self._resolved_k_scale is not None
                 and self._resolved_v_scale is not None
@@ -2267,7 +2358,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
             assert parallel_config is not None
             cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
         k_scale_rpa = v_scale_rpa = None
-        if self.kv_cache_quantized_dtype:
+        if (
+            self.kv_cache_quantized_dtype
+            and self.kv_cache_quantized_dtype != torch.int16
+        ):
             if (
                 self._resolved_k_scale is not None
                 and self._resolved_v_scale is not None
@@ -2477,6 +2571,14 @@ class PallasMLAttentionBackend(AttentionBackend):
                 kv_packing=kv_packing,
             )
         kv_dtype = _resolve_kv_cache_dtype(cache_dtype_str)
+        if kv_dtype == torch.int16:
+            from vllm_torchtpu.kernels.ragged_paged_attention.int4_global_kv import (
+                get_int4_kv_cache_shape,
+            )
+
+            return get_int4_kv_cache_shape(
+                num_blocks, block_size, num_kv_heads, padded_head_size
+            )
         kv_packing = get_dtype_packing(kv_dtype)
         return mla_v2_kernel.get_kv_cache_shape(
             total_num_pages=num_blocks,
