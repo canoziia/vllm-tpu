@@ -442,6 +442,7 @@ def verify_dflash2_tree_greedy_device(
 
 
 _TREE_KV_COMPACT_OP = None
+_TREE_KV_COMPACT_4D_OPS: dict[tuple[tuple[int, ...], tuple[int, ...]], object] = {}
 
 
 def _get_tree_kv_compact_op():
@@ -479,16 +480,120 @@ def _get_tree_kv_compact_op():
     return op
 
 
+def _reshape_packed_kv_jax(kv_cache, shape: tuple[int, ...]):
+    if kv_cache.shape[-2:] == shape[-2:]:
+        return kv_cache.reshape(shape)
+    packed = kv_cache.transpose(3, 0, 1, 2, 4)
+    packed_shape = (shape[3], *shape[:3], shape[4])
+    return packed.reshape(packed_shape).transpose(1, 2, 3, 0, 4)
+
+
+def _reshape_packed_kv_torch(
+    kv_cache: torch.Tensor, shape: tuple[int, ...]
+) -> torch.Tensor:
+    if kv_cache.shape[-2:] == shape[-2:]:
+        return kv_cache.reshape(shape)
+    packed = kv_cache.permute(3, 0, 1, 2, 4).contiguous()
+    packed_shape = (shape[3], *shape[:3], shape[4])
+    return packed.reshape(packed_shape).permute(1, 2, 3, 0, 4).contiguous()
+
+
+def _get_tree_kv_compact_4d_op(
+    pool_shape: tuple[int, ...],
+    native_5d_shape: tuple[int, ...],
+):
+    """Return a donated in-place JAX custom op for 4D shared-pool KV compaction.
+
+    Reinterprets the 4D shared pool ``(num_blocks, block_size, packing, words)``
+    as its native 5D paged KV view via the exact same packed-axis transpose used
+    by ``_pallas_rpa_kernel_impl``, compacts winning tree slots, and restores
+    the 4D pool layout in-place on the donated buffer.
+    """
+    key = (tuple(pool_shape), tuple(native_5d_shape))
+    existing = _TREE_KV_COMPACT_4D_OPS.get(key)
+    if existing is not None:
+        return existing
+    import jax
+    from torch.tpu import pallas
+
+    packing = native_5d_shape[3]
+    packed_pool_shape = (pool_shape[0], pool_shape[1], 1, packing, pool_shape[3])
+    op_idx = len(_TREE_KV_COMPACT_4D_OPS)
+
+    def _jax_compact_4d(kv_cache, src_pages, src_offs, dst_pages, dst_offs):
+        kv_5d = _reshape_packed_kv_jax(
+            kv_cache.reshape(packed_pool_shape), native_5d_shape
+        )
+        gathered = kv_5d[src_pages, src_offs]
+        new_kv_5d = kv_5d.at[dst_pages, dst_offs].set(gathered)
+        return _reshape_packed_kv_jax(new_kv_5d, packed_pool_shape).reshape(pool_shape)
+
+    _jax_compact_4d.__annotations__ = {
+        "kv_cache": jax.Array,
+        "src_pages": jax.Array,
+        "src_offs": jax.Array,
+        "dst_pages": jax.Array,
+        "dst_offs": jax.Array,
+        "return": jax.Array,
+    }
+
+    op = pallas.jax_op(
+        f"pallas::tree_kv_compact_4d_{op_idx}",
+        _jax_compact_4d,
+        donate_argnums=(0,),
+    )
+    op.register_fake(lambda kv_cache, *args: torch.empty_like(kv_cache))
+    _TREE_KV_COMPACT_4D_OPS[key] = op
+    return op
+
+
+def compute_4d_pool_compact_spec(
+    kv_cache: torch.Tensor,
+    num_kv_heads: int,
+    head_size: int,
+    subpage_split: int = 1,
+) -> tuple[tuple[int, ...], int]:
+    """Return ``(native_5d_shape, table_scale)`` for a 4D NHD shared KV pool."""
+    import math
+
+    from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+
+    pool_shape = tuple(kv_cache.shape)
+    native_page_shape = PallasAttentionBackend.get_kv_cache_shape(
+        1,
+        pool_shape[1],
+        num_kv_heads,
+        head_size,
+        kv_cache.dtype,
+    )
+    native_page_elements = math.prod(native_page_shape[1:])
+    pages_per_pool_page = math.prod(pool_shape[1:]) // native_page_elements
+    assert pages_per_pool_page % subpage_split == 0, (
+        f"4D shared KV pool holds {pages_per_pool_page} native pages, not a "
+        f"multiple of subpage_split ({subpage_split})"
+    )
+    table_scale = pages_per_pool_page // subpage_split
+    native_5d_shape = (
+        pool_shape[0] * pages_per_pool_page,
+        *native_page_shape[1:],
+    )
+    return native_5d_shape, table_scale
+
+
 def compact_tree_kv_cache_5d(
     kv_cache: torch.Tensor,
     block_tables: torch.Tensor,
     prefix_lens: torch.Tensor,
     accepted_path_idx: torch.Tensor,
+    compact_4d_spec: tuple[tuple[int, ...], int] | None = None,
 ) -> None:
     """Compact winning Tree-DFlash2 KV entries into contiguous slots
-    ``prefix_len .. prefix_len + M - 1`` inside a 5D TPU paged KV cache.
+    ``prefix_len .. prefix_len + M - 1`` inside a 5D native or 4D shared-pool
+    TPU paged KV cache.
     """
-    if kv_cache.ndim != 5:
+    if kv_cache.ndim not in (4, 5):
+        return
+    if kv_cache.ndim == 4 and compact_4d_spec is None:
         return
     num_reqs, compact_len = accepted_path_idx.shape
     page_size = int(kv_cache.shape[1])
@@ -510,6 +615,35 @@ def compact_tree_kv_cache_5d(
     src_offs = src_pos % page_size
     dst_pages = bt_2d[req_rows, (dst_pos // page_size).clamp(max=max_col)].to(torch.long)
     dst_offs = dst_pos % page_size
+
+    if kv_cache.ndim == 4:
+        assert compact_4d_spec is not None
+        native_5d_shape, table_scale = compact_4d_spec
+        if table_scale > 1:
+            src_pages = src_pages * table_scale
+            dst_pages = dst_pages * table_scale
+        if kv_cache.device.type == "tpu":
+            op = _get_tree_kv_compact_4d_op(tuple(kv_cache.shape), native_5d_shape)
+            new_kv = op(
+                kv_cache,
+                src_pages.to(torch.int32),
+                src_offs.to(torch.int32),
+                dst_pages.to(torch.int32),
+                dst_offs.to(torch.int32),
+            )
+            kv_cache.copy_(new_kv)
+            return
+        pool_shape = tuple(kv_cache.shape)
+        packing = native_5d_shape[3]
+        packed_pool_shape = (pool_shape[0], pool_shape[1], 1, packing, pool_shape[3])
+        kv_5d = _reshape_packed_kv_torch(
+            kv_cache.reshape(packed_pool_shape), native_5d_shape
+        )
+        gathered = kv_5d[src_pages, src_offs].clone()
+        kv_5d[dst_pages, dst_offs] = gathered
+        restored = _reshape_packed_kv_torch(kv_5d, packed_pool_shape).reshape(pool_shape)
+        kv_cache.copy_(restored)
+        return
 
     if kv_cache.device.type == "tpu":
         op = _get_tree_kv_compact_op()

@@ -5218,7 +5218,14 @@ class TPUModelRunner(GPUModelRunner):
                 )
 
             active_tree_state: tuple[
-                Any, list[tuple[list[torch.Tensor], torch.Tensor, torch.Tensor]]
+                Any,
+                list[
+                    tuple[
+                        list[tuple[torch.Tensor, tuple[tuple[int, ...], int] | None]],
+                        torch.Tensor,
+                        torch.Tensor,
+                    ]
+                ],
             ] | None = None
             positions_for_forward = self.position_ids
             tree_md_items: list[Any] = []
@@ -5291,11 +5298,16 @@ class TPUModelRunner(GPUModelRunner):
                         from vllm.model_executor.layers.attention_layer_base import (
                             AttentionLayerBase,
                         )
+                        from vllm_torchtpu.spec_decode.tree_dflash2 import (
+                            compute_4d_pool_compact_spec,
+                        )
 
                         draft_layer_names: set[str] = set(
                             getattr(self.drafter, "_draft_attn_layer_names", None) or ()
                         )
                         layer_kv_map = {}
+                        n_5d = 0
+                        n_4d = 0
                         for lname, layer_mod in get_layers_from_vllm_config(
                             self.vllm_config, AttentionLayerBase
                         ).items():
@@ -5307,17 +5319,43 @@ class TPUModelRunner(GPUModelRunner):
                                 if isinstance(lkv, (list, tuple)) and len(lkv) > 0
                                 else lkv
                             )
-                            if isinstance(kv_t, torch.Tensor) and kv_t.ndim == 5:
-                                layer_kv_map[lname] = kv_t
+                            if not isinstance(kv_t, torch.Tensor):
+                                continue
+                            if kv_t.ndim == 5:
+                                layer_kv_map[lname] = (kv_t, None)
+                                n_5d += 1
+                            elif kv_t.ndim == 4:
+                                impl = getattr(layer_mod, "impl", None)
+                                n_kvh = int(
+                                    getattr(impl, "num_kv_heads", None)
+                                    or getattr(layer_mod, "num_kv_heads")
+                                )
+                                h_sz = int(
+                                    getattr(impl, "head_size", None)
+                                    or getattr(layer_mod, "head_size")
+                                )
+                                sub_split = int(getattr(impl, "_subpage_split", 1) or 1)
+                                spec_4d = compute_4d_pool_compact_spec(
+                                    kv_t, n_kvh, h_sz, sub_split
+                                )
+                                layer_kv_map[lname] = (kv_t, spec_4d)
+                                n_4d += 1
                         self._cached_target_layer_kv_map = layer_kv_map
                         logger.info(
-                            "Tree-DFlash2 mapped %d target 5D KV caches (excluded %d draft layers).",
+                            "Tree-DFlash2 mapped %d target KV caches (%d native 5D, %d shared-pool 4D; excluded %d draft layers).",
                             len(layer_kv_map),
+                            n_5d,
+                            n_4d,
                             len(draft_layer_names),
                         )
 
                     kv_groups_by_bt: dict[
-                        int, tuple[list[torch.Tensor], torch.Tensor, torch.Tensor]
+                        int,
+                        tuple[
+                            list[tuple[torch.Tensor, tuple[tuple[int, ...], int] | None]],
+                            torch.Tensor,
+                            torch.Tensor,
+                        ],
                     ] = {}
                     seen_group_kv: set[tuple[int, int]] = set()
                     if isinstance(attn_metadata, dict):
@@ -5327,11 +5365,12 @@ class TPUModelRunner(GPUModelRunner):
                             md_item.tree_ancestor_bits = flat_bits
                             md_item.tree_depths = flat_depths
                             tree_md_items.append(md_item)
-                            kv_t = layer_kv_map.get(lname)
+                            kv_entry = layer_kv_map.get(lname)
                             if (
-                                kv_t is not None
+                                kv_entry is not None
                                 and md_item.block_tables is not None
                             ):
+                                kv_t, spec_4d = kv_entry
                                 bt = cast(torch.Tensor, md_item.block_tables)
                                 bt_key = id(bt)
                                 pair_key = (bt_key, id(kv_t))
@@ -5343,7 +5382,7 @@ class TPUModelRunner(GPUModelRunner):
                                             min=0,
                                         )
                                         kv_groups_by_bt[bt_key] = ([], bt, p_lens)
-                                    kv_groups_by_bt[bt_key][0].append(kv_t)
+                                    kv_groups_by_bt[bt_key][0].append((kv_t, spec_4d))
                     elif attn_metadata is not None and hasattr(attn_metadata, "seq_lens"):
                         attn_metadata.tree_ancestor_bits = flat_bits
                         attn_metadata.tree_depths = flat_depths
@@ -6514,35 +6553,42 @@ class TPUModelRunner(GPUModelRunner):
                 if (draft_chunk is not None and draft_chunk.aux_hidden_states)
                 else []
             )
-            # Deduplicate physical 5D KV tensors across HMA groups so every
-            # mutated tensor appears at most once in the @tpu_compile signature
-            # (zero aliased buffer donations), while each group indexes its
-            # own block_tables into those shared tensors.
+            # Deduplicate physical KV tensors across HMA/shared-pool groups so
+            # every mutated tensor appears at most once in the @tpu_compile
+            # signature (zero aliased buffer donations), while each group
+            # indexes its own block_tables and 4D/5D layout spec.
+            from vllm_torchtpu.spec_decode.tree_dflash2 import (
+                _get_tree_kv_compact_4d_op,
+                _get_tree_kv_compact_op,
+            )
+
+            _get_tree_kv_compact_op()
             unique_kvs: list[torch.Tensor] = []
+            unique_kv_specs: list[tuple[tuple[int, ...], int] | None] = []
             kv_id_to_idx: dict[int, int] = {}
             group_kv_indices: list[tuple[int, ...]] = []
             group_bts: list[torch.Tensor] = []
             group_pls: list[torch.Tensor] = []
-            for kvs, bt, pl in tree_kv_groups:
+            for kv_entries, bt, pl in tree_kv_groups:
                 idxs: list[int] = []
-                for kv_t in kvs:
+                for kv_t, spec_4d in kv_entries:
                     kid = id(kv_t)
                     if kid not in kv_id_to_idx:
                         kv_id_to_idx[kid] = len(unique_kvs)
                         unique_kvs.append(kv_t)
+                        unique_kv_specs.append(spec_4d)
+                        if spec_4d is not None:
+                            _get_tree_kv_compact_4d_op(tuple(kv_t.shape), spec_4d[0])
                     idxs.append(kv_id_to_idx[kid])
                 group_kv_indices.append(tuple(idxs))
                 group_bts.append(bt)
                 group_pls.append(pl)
-            # Pre-register the donated KV compaction op outside Dynamo fullgraph.
-            from vllm_torchtpu.spec_decode.tree_dflash2 import _get_tree_kv_compact_op
-
-            _get_tree_kv_compact_op()
             accepted_tokens, compacted_aux = self._verify_and_compact_tree_compiled(
                 active_tree.token_ids,
                 active_tree.parent_idx,
                 all_argmax,
                 unique_kvs,
+                tuple(unique_kv_specs),
                 tuple(group_kv_indices),
                 group_bts,
                 group_pls,
@@ -11025,6 +11071,7 @@ class TPUModelRunner(GPUModelRunner):
         tree_parent: torch.Tensor,
         all_argmax: torch.Tensor,
         unique_kvs: list[torch.Tensor],
+        unique_kv_specs: tuple[tuple[tuple[int, ...], int] | None, ...],
         group_kv_indices: tuple[tuple[int, ...], ...],
         group_bts: list[torch.Tensor],
         group_pls: list[torch.Tensor],
@@ -11048,7 +11095,13 @@ class TPUModelRunner(GPUModelRunner):
         )
         for idxs, bt, pl in zip(group_kv_indices, group_bts, group_pls, strict=True):
             for kv_idx in idxs:
-                compact_tree_kv_cache_5d(unique_kvs[kv_idx], bt, pl, accepted_path_idx)
+                compact_tree_kv_cache_5d(
+                    unique_kvs[kv_idx],
+                    bt,
+                    pl,
+                    accepted_path_idx,
+                    compact_4d_spec=unique_kv_specs[kv_idx],
+                )
         compacted_aux = (
             compact_tree_aux_hidden(
                 aux_hidden_states, accepted_path_idx, tree_size=tree_size

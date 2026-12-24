@@ -1722,7 +1722,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             attn_metadata.request_distribution,
             attn_metadata.tree_ancestor_bits,
             attn_metadata.tree_depths,
-            None,
+            self.sinks,
         )
 
     def _validate_pcp_streaming_support(self, skip_kv_update: bool) -> None:
