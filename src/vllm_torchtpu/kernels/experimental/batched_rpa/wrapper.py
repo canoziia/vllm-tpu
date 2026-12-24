@@ -481,8 +481,10 @@ def calculate_block_sizes(
     prefill_batch_size = 2
 
     # Decode visits about bkv_sz + W - 1 KV rows per sequence, so growing decode
-    # bkv_sz past W // 2 mostly adds masked MXU rows. Gated to the measured
-    # case: TPU v7x with W=1024 (Gemma 4).
+    # bkv_sz past W // 2 mostly adds masked MXU rows. On TPU v6e (generation 6),
+    # uncapped decode bkv_sz grows to 2560 (BF16 SWA) and 4096 (INT8 Global),
+    # wasting 5-16x masked MXU work at short/medium decode contexts. Capping to
+    # 512 cuts c=128 decode attention by 1.67x+ and slashes compile time.
     decode_max_bkv_sz: int | None = None
     if tpu_info.generation == 7 and model_cfgs.sliding_window == 1024:
         decode_bkv_stride = utils.align_to(mxu_column_size, serve_cfgs.page_size)
@@ -490,6 +492,16 @@ def calculate_block_sizes(
             max(decode_bkv_stride, model_cfgs.sliding_window // 2),
             decode_bkv_stride,
         )
+    elif tpu_info.generation == 6:
+        import os
+
+        cap_env = int(os.environ.get("VLLM_TPU_BATCHED_RPA_DECODE_MAX_BKV_SZ", "512"))
+        if cap_env > 0:
+            decode_bkv_stride = utils.align_to(mxu_column_size, serve_cfgs.page_size)
+            decode_max_bkv_sz = utils.align_to(
+                max(decode_bkv_stride, cap_env),
+                decode_bkv_stride,
+            )
 
     decode_block_sizes = find_best_block_sizes(
         decode_batch_size, decode_query_size, max_bkv_sz=decode_max_bkv_sz

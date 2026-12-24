@@ -440,6 +440,8 @@ def sharded_ragged_paged_attention(
     kv_layout: batched_rpa_configs.KVLayout | None = None,
     chunk_prefill_size: int | None = None,
     kv_update_only: bool = False,
+    tree_ancestor_bits: jax.Array | None = None,
+    tree_depths: jax.Array | None = None,
 ):
     """Shards along KV heads.
 
@@ -497,14 +499,25 @@ def sharded_ragged_paged_attention(
     if use_hd64 or rpa_func is ragged_paged_attention:
         # Both scalar-prefetch the whole page table; the batched kernel reads it
         # from HBM in windows.
+        orig_max_num_seqs = kv_lens.shape[0]
         kv_lens, page_indices, cu_q_lens, distribution = _live_rows(
             q.shape[0], kv_lens, page_indices, cu_q_lens, distribution
         )
+        if tree_ancestor_bits is not None and tree_depths is not None:
+            num_rows = kv_lens.shape[0]
+            tree_sz = tree_ancestor_bits.shape[0] // orig_max_num_seqs
+            tree_ancestor_bits = tree_ancestor_bits[: num_rows * tree_sz]
+            tree_depths = tree_depths[: num_rows * tree_sz]
 
     args = (q, k, v, kv_cache, kv_lens, page_indices, cu_q_lens, distribution)
-    if attention_sink is not None:
+    has_sink = attention_sink is not None
+    has_tree = tree_ancestor_bits is not None and tree_depths is not None
+    if has_sink:
         in_specs += (P("model"),)
         args += (attention_sink,)
+    if has_tree:
+        in_specs += (P(None), P(None))
+        args += (tree_ancestor_bits, tree_depths)
 
     # Speculative decoding draft-only VMEM relief: cap the KV-fetch block on the
     # local path.
@@ -542,9 +555,14 @@ def sharded_ragged_paged_attention(
     if kv_update_only:
         block_kwargs["kv_update_only"] = True
 
-    def _ragged_paged_attention(*args):
+    def _ragged_paged_attention(*call_args):
+        extra_tree_kwargs: dict[str, Any] = {}
+        if has_tree:
+            extra_tree_kwargs["tree_ancestor_bits"] = call_args[-2]
+            extra_tree_kwargs["tree_depths"] = call_args[-1]
+            call_args = call_args[:-2]
         return func(
-            *args,
+            *call_args,
             sm_scale=sm_scale,
             sliding_window=attention_chunk_size,
             q_scale=q_scale,
@@ -555,6 +573,7 @@ def sharded_ragged_paged_attention(
             use_causal_mask=use_causal_mask,
             **layout_kwargs,
             **block_kwargs,
+            **extra_tree_kwargs,
         )
 
     if not shard:
@@ -771,6 +790,8 @@ def attention(
         use_causal_mask=use_causal_mask,
         chunk_prefill_size=chunk_prefill_size,
         kv_update_only=kv_update_only,
+        tree_ancestor_bits=cast(jax.Array | None, md.tree_ancestor_bits),
+        tree_depths=cast(jax.Array | None, md.tree_depths),
     )
 
     return kv_cache, output

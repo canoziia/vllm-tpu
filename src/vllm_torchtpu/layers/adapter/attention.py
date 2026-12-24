@@ -16,6 +16,7 @@ import dataclasses
 import functools
 import inspect
 import math
+import os
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, ClassVar, Literal, cast
 
@@ -358,6 +359,8 @@ def _pallas_rpa_kernel_impl(
     subpage_split: int = 1,
     chunk_prefill_size: int | None = None,
     kv_update_only: bool = False,
+    tree_ancestor_bits: jax.Array | None = None,
+    tree_depths: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     pool_shape = kv_cache.shape
     # Fold the block-major pool's `(num_blocks, rows_per_block, *page)` layout so
@@ -411,6 +414,8 @@ def _pallas_rpa_kernel_impl(
         seq_lens=seq_lens,
         query_start_loc=query_start_loc,
         request_distribution=request_distribution,
+        tree_ancestor_bits=tree_ancestor_bits,
+        tree_depths=tree_depths,
     )
     new_kv_cache, outputs = attention(
         kv_cache,
@@ -474,7 +479,47 @@ def _pallas_rpa_kernel_default(
 
     Full signature (not `*args, **kwargs`) is required so `pallas.jax_op` can
     introspect argument types via `_verify_signature`.
+
+    Compile-time hybrid dispatch on TPU (same 5D NHD / HEAD_ALONG_SUBLANE KV
+    layout): small decode / speculative buckets (`M <= 32`) stay on `rpa_v3`
+    for lowest fixed latency, while medium/large batches (`M >= 64`, including
+    `c=64/128` decode and `4K/8K` prefill) dispatch to `batched_rpa`.
     """
+    use_hybrid_batched = (
+        os.environ.get("VLLM_TPU_HYBRID_BATCHED_RPA", "1") == "1"
+        and not kv_update_only
+        and not skip_kv_update
+        and not block_major
+        and chunk_prefill_size is None
+        and kv_cache.ndim == 5
+        and kv_cache.shape[1] % 128 == 0
+        and query.shape[-1] == 128
+        and query.shape[0] >= 64
+    )
+    if use_hybrid_batched:
+        return _pallas_rpa_kernel_impl(
+            kv_cache,
+            query,
+            key,
+            value,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            sinks,
+            q_scale,
+            k_scale,
+            v_scale,
+            mesh=mesh,
+            sliding_window=sliding_window,
+            skip_kv_update=skip_kv_update,
+            rpa_func=ragged_paged_attention_batched,
+            sm_scale=sm_scale,
+            soft_cap=soft_cap,
+            use_causal_mask=use_causal_mask,
+            kv_layout=batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE,
+            block_major=block_major,
+        )
     return _pallas_rpa_kernel_impl(
         kv_cache,
         query,
@@ -498,6 +543,59 @@ def _pallas_rpa_kernel_default(
         block_major=block_major,
         chunk_prefill_size=chunk_prefill_size,
         kv_update_only=kv_update_only,
+    )
+
+
+def _pallas_rpa_kernel_tree(
+    kv_cache: jax.Array,
+    query: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    tree_ancestor_bits: jax.Array,
+    tree_depths: jax.Array,
+    sinks: jax.Array | None,
+    q_scale: float | None,
+    k_scale: float | None,
+    v_scale: float | None,
+    *,
+    mesh: jax.sharding.Mesh,
+    sliding_window: int | None,
+    sm_scale: float | None = None,
+    soft_cap: float | None = None,
+    skip_kv_update: bool,
+    use_causal_mask: bool = True,
+    block_major: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Single-pass tree-masked Pallas RPA entry for Tree-DFlash2 verification."""
+    return _pallas_rpa_kernel_impl(
+        kv_cache,
+        query,
+        key,
+        value,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        request_distribution,
+        sinks,
+        q_scale,
+        k_scale,
+        v_scale,
+        mesh=mesh,
+        sliding_window=sliding_window,
+        skip_kv_update=skip_kv_update,
+        rpa_func=ragged_paged_attention,
+        sm_scale=sm_scale,
+        soft_cap=soft_cap,
+        use_causal_mask=use_causal_mask,
+        block_major=block_major,
+        chunk_prefill_size=None,
+        kv_update_only=False,
+        tree_ancestor_bits=tree_ancestor_bits,
+        tree_depths=tree_depths,
     )
 
 
@@ -1131,8 +1229,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self.sharded_draft_dcp_kv_heads = 0
         self.rpa_dcp_cache_kernel = None  # CACHE_ONLY pass, returns (out, lse)
         self.rpa_dcp_new_kernel = None  # NEW_TOKENS_ONLY pass, returns (out, lse)
-        self.rpa_tree_cache_kernel = None  # Tree-DFlash2 CACHE_ONLY pass (out, lse)
-        self.rpa_tree_kv_write_kernel = None  # Tree-DFlash2 kv_update_only pass
+        self.rpa_tree_kernel = None  # Single-pass tree-masked Pallas RPA op
         # Block-major bundled kernel and pre-allocated layer index. Initialized by
         # setup_bundled() after bundle allocation and prior to torch.compile tracing.
         # During profile_run, ctx.kv_cache_bundle is None and forward falls back to
@@ -1516,6 +1613,74 @@ class PallasAttentionBackendImpl(AttentionImpl):
             decode_query_size=self.decode_query_size,
         )
 
+    def _build_tree_rpa_kernel(
+        self,
+        q_scale: float | None,
+        k_scale: float | None,
+        v_scale: float | None,
+        skip_kv_update: bool = False,
+        block_major: bool = False,
+    ):
+        ctx = get_vllm_model_wrapper_context()
+        mesh, op_mesh, input_partition_specs = self._select_kernel_mesh(
+            ctx.mesh, False
+        )
+        registry_key = (
+            "pallas::rpa_tree_kernel",
+            self.sliding_window,
+            self.scale,
+            self.logits_soft_cap,
+            id(mesh),
+            q_scale,
+            k_scale,
+            v_scale,
+            skip_kv_update,
+            self.use_causal_mask,
+            block_major,
+        )
+        existing = self._kernel_registry.get(registry_key)
+        if existing is not None:
+            return existing
+
+        kernel_instance_id = self._allocate_kernel_instance_id()
+        op_name = f"pallas::rpa_tree_kernel_{kernel_instance_id}"
+        wrapped_fn = functools.partial(
+            _pallas_rpa_kernel_tree,
+            mesh=mesh,
+            sliding_window=self.sliding_window,
+            sm_scale=self.scale,
+            soft_cap=self.logits_soft_cap,
+            q_scale=q_scale,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            skip_kv_update=skip_kv_update,
+            use_causal_mask=self.use_causal_mask,
+            block_major=block_major,
+        )
+        rpa_donate_argnums = None if envs.TPU_KERNEL_ITER_MODE else (0,)
+        rpa_tree_op = pallas.jax_op(
+            op_name,
+            wrapped_fn,
+            donate_argnums=rpa_donate_argnums,
+            mesh=op_mesh,
+            input_partition_specs=input_partition_specs,
+        )
+
+        def _fake_tree_rpa_op(
+            kv_cache: torch.Tensor, query: torch.Tensor, *args, **kwargs
+        ):
+            return torch.empty_like(kv_cache), torch.empty_like(query)
+
+        rpa_tree_op.register_fake(_fake_tree_rpa_op)
+
+        def rpa_tree_impl(kv_cache, *args, **kwargs):
+            new_kv_cache, output = rpa_tree_op(kv_cache, *args, **kwargs)
+            kv_cache.copy_(new_kv_cache)
+            return output
+
+        self._kernel_registry[registry_key] = rpa_tree_impl
+        return rpa_tree_impl
+
     def _run_tree_dflash2_forward(
         self,
         layer: AttentionLayer,
@@ -1525,44 +1690,28 @@ class PallasAttentionBackendImpl(AttentionImpl):
         kv_cache: torch.Tensor,
         attn_metadata: AttentionMetadata,
     ) -> torch.Tensor:
-        """Tree-DFlash2 target attention: CACHE_ONLY prefix attention merged
-        via LSE with local ancestor-masked tree attention (zero KV pollution).
-        """
-        from vllm_torchtpu.spec_decode.tree_dflash2 import (
-            merge_prefix_and_tree_attention,
-        )
-
-        k_scale = v_scale = None
-        if self.kv_cache_quantized_dtype:
-            if (
-                self._resolved_k_scale is not None
-                and self._resolved_v_scale is not None
-            ):
-                k_scale = self._resolved_k_scale
-                v_scale = self._resolved_v_scale
-            else:
-                k_scale, v_scale = _resolve_int8_kv_scales(
-                    layer, self.kv_cache_quantized_dtype
-                )
-        if self.rpa_tree_cache_kernel is None:
-            self.rpa_tree_cache_kernel, _ = _build_dcp_kernels(
-                sliding_window=self.sliding_window,
-                sm_scale=self.scale,
-                logits_soft_cap=self.logits_soft_cap,
-                q_scale=None,
-                k_scale=k_scale,
-                v_scale=v_scale,
-                cp_group_size=1,
-                cp_rank=0,
-                kv_layout=self.kv_layout,
-                decode_query_size=self.decode_query_size,
+        """Single-pass tree-masked Pallas RPA for Tree-DFlash2 verification."""
+        if self.rpa_tree_kernel is None:
+            k_scale = v_scale = None
+            if self.kv_cache_quantized_dtype:
+                if (
+                    self._resolved_k_scale is not None
+                    and self._resolved_v_scale is not None
+                ):
+                    k_scale = self._resolved_k_scale
+                    v_scale = self._resolved_v_scale
+                else:
+                    k_scale, v_scale = _resolve_int8_kv_scales(
+                        layer, self.kv_cache_quantized_dtype
+                    )
+            self.rpa_tree_kernel = self._build_tree_rpa_kernel(
+                None,
+                k_scale,
+                v_scale,
+                skip_kv_update=self.kv_sharing_target_layer_name is not None,
+                block_major=self._bm_kernel,
             )
-
-        ancestor_mask = cast(torch.Tensor, attn_metadata.tree_ancestor_mask)
-        # 1. Prefix KV attention (CACHE_ONLY, returns (out, lse), skip_kv_update=True).
-        #    Note: batched_rpa CACHE_ONLY expects full seq_lens (= prefix_len + q_len)
-        #    and internally computes cache_len = seq_lens - q_len = prefix_len.
-        prefix_out, prefix_lse = self.rpa_tree_cache_kernel(
+        return self.rpa_tree_kernel(
             kv_cache,
             query,
             key,
@@ -1571,57 +1720,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
             attn_metadata.block_tables,
             attn_metadata.query_start_loc,
             attn_metadata.request_distribution,
+            attn_metadata.tree_ancestor_bits,
+            attn_metadata.tree_depths,
             None,
-            k_scale,
-            v_scale,
         )
-
-        # 2-3. Local ancestor-masked attention over R * T tree tokens + LSE merge
-        num_reqs, tree_size, _ = ancestor_mask.shape
-        n_tree_tokens = num_reqs * tree_size
-        q_tree = query[:n_tree_tokens].view(num_reqs, tree_size, query.shape[1], query.shape[2])
-        k_tree = key[:n_tree_tokens].view(num_reqs, tree_size, key.shape[1], key.shape[2])
-        v_tree = value[:n_tree_tokens].view(num_reqs, tree_size, value.shape[1], value.shape[2])
-        # Dequantize local K/V if kv_cache_quantized_dtype quantized them above.
-        if self.kv_cache_quantized_dtype and k_scale is not None and v_scale is not None:
-            k_tree = k_tree.to(query.dtype) * k_scale
-            v_tree = v_tree.to(query.dtype) * v_scale
-        merged = merge_prefix_and_tree_attention(
-            prefix_out[:n_tree_tokens],
-            prefix_lse[:n_tree_tokens],
-            q_tree,
-            k_tree,
-            v_tree,
-            ancestor_mask,
-            self.scale,
-            soft_cap=self.logits_soft_cap,
-        )
-
-        # 4. Write the T tree tokens' K/V into temporary slots
-        #    [prefix_len .. prefix_len + T - 1] AFTER prefix CACHE_ONLY
-        #    completed, so sibling K/V never leaks into this step's attention
-        #    and compact_tree_kv_cache_5d can compact the winning path in-place.
-        if (
-            self.kv_sharing_target_layer_name is None
-            and self.rpa_tree_kv_write_kernel is not None
-        ):
-            self.rpa_tree_kv_write_kernel(
-                kv_cache,
-                query,
-                key,
-                value,
-                attn_metadata.seq_lens,
-                attn_metadata.block_tables,
-                attn_metadata.query_start_loc,
-                attn_metadata.request_distribution,
-                None,
-            )
-
-        if n_tree_tokens < query.shape[0]:
-            out = prefix_out.clone()
-            out[:n_tree_tokens] = merged.to(prefix_out.dtype)
-            return out
-        return merged.to(query.dtype)
 
     def _validate_pcp_streaming_support(self, skip_kv_update: bool) -> None:
         unsupported_features = []
@@ -1915,9 +2017,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 kv_update_only=True,
             )
 
-        # Pre-build Tree-DFlash2 CACHE_ONLY + kv_update_only ops outside Dynamo
-        # so runtime `vllm_xargs={"tree_dflash2": true}` compiles cleanly into
-        # a single fused XLA graph with zero pallas.jax_op registration breaks.
+        # Pre-build single-pass tree-masked Pallas RPA op outside Dynamo so
+        # runtime `vllm_xargs={"tree_dflash2": true}` compiles cleanly into a
+        # single fused XLA graph with zero pallas.jax_op registration breaks.
         if (
             self.use_causal_mask
             and not skip_kv_update
@@ -1928,29 +2030,13 @@ class PallasAttentionBackendImpl(AttentionImpl):
             and vllm_config.speculative_config is not None
             and vllm_config.speculative_config.method in ("dflash", "dflash2")
         ):
-            self.rpa_tree_cache_kernel, _ = _build_dcp_kernels(
-                sliding_window=self.sliding_window,
-                sm_scale=self.scale,
-                logits_soft_cap=self.logits_soft_cap,
-                q_scale=None,
-                k_scale=k_scale,
-                v_scale=v_scale,
-                cp_group_size=1,
-                cp_rank=0,
-                kv_layout=self.kv_layout,
-                decode_query_size=self.decode_query_size,
+            self.rpa_tree_kernel = self._build_tree_rpa_kernel(
+                None,
+                k_scale,
+                v_scale,
+                skip_kv_update=False,
+                block_major=self._bm_kernel,
             )
-            if "kv_update_only" in inspect.signature(self._kernel_entry).parameters:
-                self.rpa_tree_kv_write_kernel = self._build_rpa_kernel(
-                    None,
-                    k_scale,
-                    v_scale,
-                    skip_kv_update=False,
-                    use_pcp_streaming=False,
-                    cp_kv_cache_interleave_size=0,
-                    block_major=self._bm_kernel,
-                    kv_update_only=True,
-                )
 
     def runs_batched_rpa_schedule(self) -> bool:
         return False
@@ -2133,8 +2219,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
         parallel_config = None if vllm_config is None else vllm_config.parallel_config
 
         if (
-            getattr(attn_metadata, "tree_ancestor_mask", None) is not None
-            and getattr(attn_metadata, "tree_prefix_lens", None) is not None
+            getattr(attn_metadata, "tree_ancestor_bits", None) is not None
+            and getattr(attn_metadata, "tree_depths", None) is not None
         ):
             outputs = self._run_tree_dflash2_forward(
                 layer, query, key, value, kv_cache, attn_metadata

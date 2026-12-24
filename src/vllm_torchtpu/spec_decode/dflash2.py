@@ -98,7 +98,9 @@ def selector_walk_with_confidence(
     return torch.cat(tokens, dim=1), torch.cat(confs, dim=1)
 
 
-def _upgrade_dflash2_layers_for_tpu(draft_model: torch.nn.Module) -> None:
+def _upgrade_dflash2_layers_for_tpu(
+    draft_model: torch.nn.Module, draft_block_size: int | None = None
+) -> None:
     """Replace upstream @support_torch_compile CandidateSelector and
     DFlashGroupedConv with TPU's @ignore_torch_compile / FP32-exact subclasses
     (zero-copy parameter sharing) so DFlash2Proposer._dflash_forward_and_sample
@@ -116,13 +118,17 @@ def _upgrade_dflash2_layers_for_tpu(draft_model: torch.nn.Module) -> None:
     for layer in getattr(inner, "layers", ()):
         for attr in ("attention_conv", "mlp_conv"):
             conv = getattr(layer, attr, None)
-            if conv is not None and not isinstance(conv, TpuDFlashGroupedConv):
-                conv.__class__ = TpuDFlashGroupedConv
-                upgraded_convs += 1
+            if conv is not None:
+                if not isinstance(conv, TpuDFlashGroupedConv):
+                    conv.__class__ = TpuDFlashGroupedConv
+                    upgraded_convs += 1
+                if draft_block_size is not None and getattr(conv, "block_size", None) != draft_block_size:
+                    conv.block_size = draft_block_size
     if upgraded_convs:
         logger.info(
-            "Upgraded %d DFlash2 DFlashGroupedConv modules to TPU FP32-exact impl.",
+            "Upgraded %d DFlash2 DFlashGroupedConv modules to TPU FP32-exact impl (block_size=%s).",
             upgraded_convs,
+            draft_block_size,
         )
 
 
@@ -140,26 +146,50 @@ class DFlash2Proposer(DFlashProposer):
                 "set draft_sample_method='greedy'."
             )
         self._default_tree_enabled = os.environ.get("VLLM_TPU_TREE_DFLASH2", "0") == "1"
-        self._default_tree_size = int(os.environ.get("VLLM_TPU_TREE_SIZE", "16"))
+        # Native drafter block_size (16 for Muse Glimmer DFlash2: 1 anchor + 15
+        # mask slots) is decoupled from num_speculative_tokens (up to 31 when
+        # T=32 Tree-DFlash2 is enabled) so the 5L drafter always runs at its
+        # trained block_size while tree expansion can emit up to 32 nodes.
+        native_blk = self.dflash_config.get("block_size")
+        if native_blk is None:
+            hf_cfg = spec.draft_model_config.hf_config
+            native_blk = getattr(hf_cfg, "block_size", None)
+        sched_window = self._query_block_size(spec.num_speculative_tokens)
+        if native_blk is not None:
+            self._draft_block_size = min(int(native_blk), sched_window)
+        else:
+            # Standard DFlash2 checkpoints train with block_size=16 (K=15).
+            self._draft_block_size = min(16, sched_window) if sched_window > 16 else sched_window
+        max_tree_cap = min(32, sched_window)
+        self._default_tree_size = min(
+            max_tree_cap,
+            int(os.environ.get("VLLM_TPU_TREE_SIZE", str(max_tree_cap))),
+        )
         self._step_tree_enabled: bool = self._default_tree_enabled
         self._step_tree_size: int = self._default_tree_size
         self.use_confidence_head: bool = bool(spec.enable_adaptive_verification)
         self._draft_confidences: DraftConfidences | None = None
         self._last_draft_trees: list[DraftTreeBatch] | None = None
         # Per-request pending Tree-DFlash2 topology for the next target verify
-        # step: req_id -> (parent_idx [T], depth [T], ancestor_mask [T, T]).
+        # step: req_id -> (parent_idx [T], depth [T], ancestor_bits [T]).
         self._pending_trees_by_req: dict[
             str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]
         ] = {}
         self._step_tree_req_ids: set[str] = set()
 
+    @property
+    def block_size(self) -> int:
+        """Native query block size for the DFlash2 drafter backbone."""
+        return self._draft_block_size
+
     def configure_step_controls(
         self, spec_control_overrides: dict[str, dict[str, Any]] | None
     ) -> None:
         """Apply per-step runtime controls from SchedulerOutput (tree_dflash2, tree_size)."""
+        max_tree_cap = min(32, 1 + self.speculative_config.num_speculative_tokens)
         if not spec_control_overrides:
             self._step_tree_enabled = self._default_tree_enabled
-            self._step_tree_size = self._default_tree_size
+            self._step_tree_size = max(2, min(max_tree_cap, self._default_tree_size))
             self._step_tree_req_ids = set()
             return
         tree_req_ids = {
@@ -184,9 +214,8 @@ class DFlash2Proposer(DFlashProposer):
             default=self._default_tree_size,
         )
         self._step_tree_enabled = any_tree
-        # Cap active tree_size to block_size (= 1 + K) so every verify window
-        # fits natively inside the scheduler's 1 + K KV slot allocation.
-        self._step_tree_size = max(2, min(self.block_size, max_tree_size))
+        # Cap active tree_size to min(32, 1 + K_max) for uint32 bitmask RPA.
+        self._step_tree_size = max(2, min(max_tree_cap, max_tree_size))
         self._step_tree_req_ids = tree_req_ids
 
     def pop_active_tree_for_chunk(
@@ -217,12 +246,12 @@ class DFlash2Proposer(DFlashProposer):
         token_ids = input_ids[:n_tokens].view(num_reqs, tree_size)
         parent_idx = torch.stack([e[0] for e in entries], dim=0)
         depth = torch.stack([e[1] for e in entries], dim=0)
-        ancestor_mask = torch.stack([e[2] for e in entries], dim=0)
+        ancestor_bits = torch.stack([e[2] for e in entries], dim=0)
         return DraftTreeBatch(
             token_ids=token_ids,
             parent_idx=parent_idx,
             depth=depth,
-            attn_mask=ancestor_mask,
+            ancestor_bits=ancestor_bits,
         )
 
     def take_draft_confidences(self) -> DraftConfidences | None:
@@ -250,7 +279,9 @@ class DFlash2Proposer(DFlashProposer):
     def load_model(self, target_model) -> None:
         super().load_model(target_model)
         assert self.draft_model is not None
-        _upgrade_dflash2_layers_for_tpu(self.draft_model)
+        _upgrade_dflash2_layers_for_tpu(
+            self.draft_model, draft_block_size=self.block_size
+        )
         for attr in ("compute_candidates", "candidate_head_hbm_bytes"):
             if not hasattr(self.draft_model, attr):
                 raise RuntimeError(
@@ -277,9 +308,7 @@ class DFlash2Proposer(DFlashProposer):
         """
         assert self.draft_model is not None
         tokens = max(self.draft_forward_buckets())
-        drafts = (
-            tokens // self.block_size
-        ) * self.speculative_config.num_speculative_tokens
+        drafts = (tokens // self.block_size) * (self.block_size - 1)
         selector = self.draft_model.model.candidate_selector
         top_k = int(selector.top_k)
         rank = int(selector.predecessor_codebook.shape[1])
@@ -383,7 +412,7 @@ class DFlash2Proposer(DFlashProposer):
             tree.token_ids,
             tree.parent_idx,
             tree.depth,
-            tree.ancestor_mask,
+            tree.ancestor_bits,
             confidences,
         )
 
@@ -396,9 +425,10 @@ class DFlash2Proposer(DFlashProposer):
         warmup: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Dispatch to compiled linear DFlash2 or Tree-DFlash2 draft graph."""
+        target_k = self.speculative_config.num_speculative_tokens
         if not warmup and self._step_tree_enabled:
             with forward_context():
-                tree_tokens, parent_idx, depth, ancestor_mask, confs = (
+                tree_tokens, parent_idx, depth, ancestor_bits, confs = (
                     self._dflash_forward_tree(
                         input_ids, positions, self.block_size, self._step_tree_size
                     )
@@ -407,7 +437,7 @@ class DFlash2Proposer(DFlashProposer):
                 token_ids=tree_tokens,
                 parent_idx=parent_idx,
                 depth=depth,
-                attn_mask=ancestor_mask,
+                ancestor_bits=ancestor_bits,
             )
             if self._last_draft_trees is None:
                 self._last_draft_trees = []
@@ -424,20 +454,27 @@ class DFlash2Proposer(DFlashProposer):
                         self._pending_trees_by_req[rid] = (
                             parent_idx[row_idx],
                             depth[row_idx],
-                            ancestor_mask[row_idx],
+                            ancestor_bits[row_idx],
                         )
                     else:
                         self._pending_trees_by_req.pop(rid, None)
-            # Return the first K non-anchor draft tokens to satisfy the
-            # scheduler's [R, K] draft token contract; the full tree topology
-            # is attached via self._last_draft_trees and _pending_trees_by_req.
-            k = self.block_size - 1
-            return tree_tokens[:, 1 : 1 + k], confs
+            k_tree = self._step_tree_size - 1
+            out_tokens = tree_tokens[:, 1 : 1 + k_tree]
+            if k_tree < target_k:
+                out_tokens = torch.nn.functional.pad(
+                    out_tokens, (0, target_k - k_tree), value=0
+                )
+            return out_tokens, confs
 
         self._last_draft_trees = None
-        return super()._draft_forward(
+        lin_tokens, confs = super()._draft_forward(
             forward_context, input_ids, positions, chunk, warmup=warmup
         )
+        if lin_tokens.shape[1] < target_k:
+            lin_tokens = torch.nn.functional.pad(
+                lin_tokens, (0, target_k - lin_tokens.shape[1]), value=0
+            )
+        return lin_tokens, confs
 
     @staticmethod
     def verify_tree_greedy(

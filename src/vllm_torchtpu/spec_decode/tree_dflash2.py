@@ -1,23 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 vllm-tpu contributors
-"""Tree-DFlash2 (Diffusion Draft Tree) builder, local tree attention, and
-exact greedy tree verifier for Google TPU.
+"""Tree-DFlash2 (Diffusion Draft Tree) builder, ancestor bitmask packer,
+and exact greedy tree verifier for Google TPU.
 
 DFlash2 produces per-step top-K candidates ``candidate_ids [R, N, K]`` and
 Markov transition edge scores ``edges [R, N, K, K]`` in a single parallel
 drafter forward pass (~1.1 ms on TPU v6e-1).
 
 Instead of walking only a single linear chain (length N <= 15), Tree-DFlash2
-expands a high-probability candidate tree of ``tree_size`` nodes (including the
-root anchor at slot 0) directly from ``edges`` via best-first search:
+expands a strictly spine-preserving candidate tree of ``tree_size <= 32`` nodes:
 
   - Node 0: root anchor token (depth 0, parent -1)
-  - Nodes 1..tree_size-1: top-probability multi-branch continuations
+  - Nodes 1..spine_len: exact greedy linear DFlash2 chain (guaranteed >= linear)
+  - Nodes spine_len+1..tree_size-1: top-probability shallow branches (depths 1..4)
 
-Because TPU v6e-1 has 1,836 TOPS INT8 and 1,600 GB/s HBM (ridge point ~1,150
-ops/byte), verifying a 32-node or 48-node tree at low concurrency costs almost
-the exact same ~10-11 ms/step as verifying 16 linear tokens while raising
-prose acceptance length substantially.
+Because the full greedy linear chain occupies slots 0..spine_len, Tree-DFlash2
+is mathematically guaranteed to accept at least as many tokens as linear DFlash2
+on every step, and needs zero KV-cache compaction whenever the spine wins.
+
+The [R, T, T] ancestor mask packs into a uint32 bitmask [R, T] (128 bytes/seq
+in SMEM) consumed directly by the single-pass Pallas tree-masked RPA kernel.
 """
 
 from __future__ import annotations
@@ -26,8 +28,6 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
-
-from vllm_torchtpu.layers.adapter.cp_attention import merge_attn_results
 
 
 @dataclass
@@ -41,14 +41,16 @@ class DraftTreeBatch:
     # [R, M] depth offset from root anchor (0 for root, 1..N for drafts).
     depth: torch.Tensor
     # [R, M, M] boolean ancestor attention mask (True iff col is ancestor or self).
-    attn_mask: torch.Tensor
+    attn_mask: torch.Tensor | None = None
+    # [R, M] int32 bitmask (bit j == 1 iff node j is ancestor/self of node i; M <= 32).
+    ancestor_bits: torch.Tensor | None = None
     # [R, N] best linear chain extracted from the tree (fallback / adaptive conf).
     linear_draft_ids: torch.Tensor | None = None
     # [R, N] per-step marginal survival confidence for adaptive verification.
     linear_confidences: torch.Tensor | None = None
 
     @property
-    def ancestor_mask(self) -> torch.Tensor:
+    def ancestor_mask(self) -> torch.Tensor | None:
         return self.attn_mask
 
 
@@ -66,13 +68,60 @@ def build_tree_ancestor_mask(parent_idx: torch.Tensor) -> torch.Tensor:
     adj = eye.clone()
     row_idx = torch.arange(m, device=device).unsqueeze(0).expand(r, -1)
     batch_idx = torch.arange(r, device=device).unsqueeze(1).expand(-1, m)
-    adj[batch_idx, row_idx, safe_parent] = adj[batch_idx, row_idx, safe_parent] | has_parent
+    adj[batch_idx, row_idx, safe_parent] = (
+        adj[batch_idx, row_idx, safe_parent] | has_parent
+    )
 
     # Transitive closure via 4 boolean matmul squarings (2^4 = 16 > max_depth=15).
     reach = adj.to(torch.float32)
     for _ in range(4):
         reach = (torch.bmm(reach, reach) > 0).to(torch.float32)
     return reach > 0
+
+
+def pack_tree_ancestor_bits(attn_mask: torch.Tensor) -> torch.Tensor:
+    """Pack [R, T, T] boolean ancestor mask (T <= 32) into int32 [R, T] bitmask.
+
+    Bit j of entry [r, i] is 1 iff node j is an ancestor of (or equal to) node i.
+    Bit 31 wraps cleanly through int64 -> int32 and is bitcast to uint32 in JAX.
+    """
+    _, t, _ = attn_mask.shape
+    if t > 32:
+        raise ValueError(f"uint32 tree bitmask supports tree_size <= 32, got {t}")
+    shifts = torch.arange(t, device=attn_mask.device, dtype=torch.int64)
+    bits_i64 = (attn_mask.to(torch.int64) << shifts[None, None, :]).sum(dim=-1)
+    return bits_i64.to(torch.int32)
+
+
+def _branch_allocation(extra_budget: int, max_branch_depth: int) -> tuple[int, ...]:
+    """Allocate ``extra_budget`` non-spine branch nodes across shallow depths.
+
+    For the default T=32 (1 root + 15 spine + 16 branches), allocates
+    ``(4, 6, 4, 2)`` at depths 1..4 so depth-1 has 5 candidates (1 spine + 4 alt),
+    depth-2 has 7, depth-3 has 5, and depth-4 has 3.
+    """
+    if extra_budget <= 0 or max_branch_depth <= 0:
+        return ()
+    if extra_budget == 16 and max_branch_depth >= 4:
+        return (4, 6, 4, 2)
+    weights = [4, 6, 4, 2, 1, 1][:max_branch_depth]
+    alloc = [0] * len(weights)
+    rem = extra_budget
+    # Proportional pass followed by round-robin remainder placement.
+    total_w = sum(weights)
+    for d, w in enumerate(weights):
+        share = min(rem, (extra_budget * w) // total_w)
+        alloc[d] = share
+        rem -= share
+    idx = 0
+    while rem > 0:
+        d = idx % len(alloc)
+        alloc[d] += 1
+        rem -= 1
+        idx += 1
+    while alloc and alloc[-1] == 0:
+        alloc.pop()
+    return tuple(alloc)
 
 
 def build_dflash2_tree(
@@ -82,17 +131,21 @@ def build_dflash2_tree(
     tree_size: int = 32,
     branch_schedule: tuple[int, ...] | None = None,
 ) -> DraftTreeBatch:
-    """Build a TPU-traceable high-probability draft tree from DFlash2 edges.
+    """Build a TPU-traceable strictly spine-preserving draft tree from DFlash2 edges.
+
+    Layout:
+      - Slot 0: root anchor (depth 0, parent -1)
+      - Slots 1..spine_len: exact greedy linear DFlash2 chain (depths 1..spine_len)
+      - Slots spine_len+1..tree_size-1: highest-probability shallow branches
 
     Args:
         edges: FP32 ``[R, N, K, K]`` transition scores from CandidateSelector.
         candidate_ids: ``[R, N, K]`` candidate token IDs per draft step.
         anchor_ids: ``[R]`` root anchor token IDs.
-        tree_size: Total tree nodes including root anchor (default 32).
-        branch_schedule: Optional explicit per-depth node budget summing to
-            ``tree_size - 1``. If None, automatically allocates extra branching
-            at shallow depths (where prose uncertainty is highest) while
-            retaining full depth-N lookahead for code/counting.
+        tree_size: Total tree nodes including root anchor (default 32, max 32 for
+            single-pass uint32 Pallas tree RPA).
+        branch_schedule: Optional explicit per-depth counts of *extra* (non-spine)
+            branch nodes summing to ``tree_size - 1 - spine_len``.
 
     Returns:
         DraftTreeBatch with static shapes suitable for ``torch.compile(backend="tpu")``.
@@ -100,91 +153,104 @@ def build_dflash2_tree(
     num_reqs, num_steps, top_k = candidate_ids.shape
     device = candidate_ids.device
     log_probs = F.log_softmax(edges.float(), dim=-1)  # [R, N, K, K]
-
-    # Also compute the greedy linear chain + per-step confidences (for adaptive
-    # verification and linear fallback).
     probs = torch.exp(log_probs)
+
+    # 1. Exact greedy linear chain (matches selector_walk bit-for-bit).
     prev = torch.zeros(num_reqs, 1, 1, dtype=torch.long, device=device)
-    lin_tokens = []
-    lin_confs = []
+    lin_tokens: list[torch.Tensor] = []
+    lin_confs: list[torch.Tensor] = []
+    lin_cand_indices: list[torch.Tensor] = []
+    lin_cum_scores: list[torch.Tensor] = []
+    cum_lp = torch.zeros((num_reqs, 1), dtype=torch.float32, device=device)
+
     for s in range(num_steps):
         row_lp = log_probs[:, s].gather(1, prev.expand(-1, 1, top_k)).squeeze(1)
         row_p = probs[:, s].gather(1, prev.expand(-1, 1, top_k)).squeeze(1)
-        idx = row_lp.argmax(dim=-1, keepdim=True)
+        best_lp, idx = row_lp.max(dim=-1, keepdim=True)
+        cum_lp = cum_lp + best_lp
         lin_tokens.append(candidate_ids[:, s].gather(1, idx))
         lin_confs.append(row_p.gather(1, idx))
+        lin_cand_indices.append(idx)
+        lin_cum_scores.append(cum_lp)
         prev = idx[:, :, None]
+
     linear_draft_ids = torch.cat(lin_tokens, dim=1)  # [R, N]
     linear_confidences = torch.cat(lin_confs, dim=1)  # [R, N]
 
-    if branch_schedule is None:
-        budget = max(1, tree_size - 1)
-        if budget <= num_steps and budget >= 8:
-            # Fixed-window Tree-DFlash2 (e.g. T=16, budget=15 inside a K=15 slot):
-            # Reallocate low-acceptance tail positions (pos 8..14 have <1% accept
-            # on prose) into shallow multi-branch beams so the tree genuinely
-            # branches where prose uncertainty is highest!
-            base_depth = min(num_steps, max(5, budget // 2 + 1))
-            sched = [1] * base_depth
-            remaining = budget - base_depth
-        else:
-            # Expanded tree (e.g. T=24..48 > num_steps): keep full depth-N chain
-            # for code/counting and spend all extra budget branching shallow depths.
-            sched = [1] * min(num_steps, budget)
-            remaining = max(0, budget - len(sched))
-        # Weight shallow depths heavily (depth 0, 1, 2, 3, 4, 5)
-        shallow_weights = [4, 4, 3, 3, 2, 2, 1, 1]
-        idx_w = 0
-        while remaining > 0 and len(sched) > 0:
-            d = idx_w % min(len(sched), len(shallow_weights))
-            cap = min(top_k, shallow_weights[d] + 1)
-            if sched[d] < cap:
-                sched[d] += 1
-                remaining -= 1
-            else:
-                # Spread any leftover across remaining depths
-                placed = False
-                for dd in range(len(sched)):
-                    if sched[dd] < top_k:
-                        sched[dd] += 1
-                        remaining -= 1
-                        placed = True
-                        break
-                if not placed:
-                    break
-            idx_w += 1
-        branch_schedule = tuple(sched)
+    budget = max(1, tree_size - 1)
+    if branch_schedule is not None:
+        extra_sched = tuple(w for w in branch_schedule if w > 0)
+        extra_total = sum(extra_sched)
+        spine_len = max(1, min(num_steps, budget - extra_total))
+    elif budget > num_steps:
+        # Expanded budget (e.g. T=32, budget=31 > N=15): preserve ALL N linear
+        # spine nodes and invest all remaining slots (16 for T=32) in shallow
+        # high-probability branches.
+        spine_len = num_steps
+        extra_sched = _branch_allocation(budget - spine_len, min(num_steps, 4))
+    else:
+        # Compact budget (e.g. T=16): keep a deep 9-step linear spine plus
+        # shallow depth-1..3 branches.
+        spine_len = min(num_steps, max(1, (budget * 3) // 5))
+        extra_sched = _branch_allocation(budget - spine_len, min(spine_len, 3))
 
-    # Beam-expand level by level: at each depth s, expand all active parent
-    # beams (prev_b beams x top_k children) and pick the top `width_s` nodes
-    # by cumulative path log-probability! Pure static-shape XLA ops!
-    token_chunks = [anchor_ids.to(candidate_ids.dtype).unsqueeze(1)]  # [R, 1]
-    parent_chunks = [torch.full((num_reqs, 1), -1, dtype=torch.long, device=device)]
-    depth_chunks = [torch.zeros((num_reqs, 1), dtype=torch.long, device=device)]
+    # 2. Place root (slot 0) + contiguous greedy linear spine (slots 1..spine_len).
+    token_chunks = [
+        anchor_ids.to(candidate_ids.dtype).unsqueeze(1),
+        linear_draft_ids[:, :spine_len],
+    ]
+    spine_parents = (
+        torch.arange(0, spine_len, dtype=torch.long, device=device)
+        .unsqueeze(0)
+        .expand(num_reqs, -1)
+    )
+    spine_depths = (
+        torch.arange(1, spine_len + 1, dtype=torch.long, device=device)
+        .unsqueeze(0)
+        .expand(num_reqs, -1)
+    )
+    parent_chunks = [
+        torch.full((num_reqs, 1), -1, dtype=torch.long, device=device),
+        spine_parents,
+    ]
+    depth_chunks = [
+        torch.zeros((num_reqs, 1), dtype=torch.long, device=device),
+        spine_depths,
+    ]
 
+    # 3. Expand shallow extra branches level by level while excluding the
+    #    already-placed spine edge at each depth so every branch node is unique.
+    #    Active beams at depth 0 = [root (slot 0, cand 0, score 0)].
     prev_scores = torch.zeros((num_reqs, 1), dtype=torch.float32, device=device)
     prev_cand_idx = torch.zeros((num_reqs, 1), dtype=torch.long, device=device)
-    prev_node_offset = 0
-    prev_width = 1
-    next_offset = 1
+    prev_node_ids = torch.zeros((num_reqs, 1), dtype=torch.long, device=device)
+    next_slot = 1 + spine_len
 
-    for s, width_s in enumerate(branch_schedule):
-        if width_s <= 0 or s >= num_steps:
+    for s, extra_s in enumerate(extra_sched):
+        if extra_s <= 0 or s >= num_steps:
             break
-        # Gather transition log-probs for each active parent beam:
-        # log_probs[:, s]: [R, K, K], prev_cand_idx: [R, prev_width]
+        prev_width = prev_cand_idx.shape[1]
         gather_idx = prev_cand_idx.unsqueeze(-1).expand(-1, -1, top_k)
         trans_lp = log_probs[:, s].gather(1, gather_idx)  # [R, prev_width, K]
         cand_scores = prev_scores.unsqueeze(-1) + trans_lp  # [R, prev_width, K]
-        flat_scores = cand_scores.reshape(num_reqs, prev_width * top_k)
 
-        k_pick = min(width_s, prev_width * top_k)
+        # Mask out the already-placed spine edge (beam 0 -> lin_cand_indices[s])
+        # whenever this depth is on the spine.
+        if s < spine_len:
+            spine_c = lin_cand_indices[s]  # [R, 1]
+            cand_range = torch.arange(top_k, device=device).view(1, 1, top_k)
+            beam_range = torch.arange(prev_width, device=device).view(1, prev_width, 1)
+            is_spine_edge = (beam_range == 0) & (cand_range == spine_c.unsqueeze(1))
+            cand_scores = cand_scores.masked_fill(is_spine_edge, -1e9)
+
+        flat_scores = cand_scores.reshape(num_reqs, prev_width * top_k)
+        k_pick = min(extra_s, prev_width * top_k)
         top_scores, top_flat_idx = torch.topk(flat_scores, k=k_pick, dim=-1)
         chosen_beam = top_flat_idx // top_k  # [R, k_pick]
         chosen_cand = top_flat_idx % top_k  # [R, k_pick]
 
         chosen_tokens = candidate_ids[:, s].gather(1, chosen_cand)
-        chosen_parents = prev_node_offset + chosen_beam
+        chosen_parents = prev_node_ids.gather(1, chosen_beam)
         chosen_depths = torch.full(
             (num_reqs, k_pick), s + 1, dtype=torch.long, device=device
         )
@@ -193,90 +259,41 @@ def build_dflash2_tree(
         parent_chunks.append(chosen_parents)
         depth_chunks.append(chosen_depths)
 
-        prev_scores = top_scores
-        prev_cand_idx = chosen_cand
-        prev_node_offset = next_offset
-        prev_width = k_pick
-        next_offset += k_pick
+        branch_slots = (
+            torch.arange(next_slot, next_slot + k_pick, dtype=torch.long, device=device)
+            .unsqueeze(0)
+            .expand(num_reqs, -1)
+        )
+        next_slot += k_pick
+
+        # Next depth's active parent beams: [spine node at slot s+1] + [new branches].
+        if s < spine_len:
+            spine_slot = torch.full(
+                (num_reqs, 1), s + 1, dtype=torch.long, device=device
+            )
+            prev_scores = torch.cat([lin_cum_scores[s], top_scores], dim=1)
+            prev_cand_idx = torch.cat([lin_cand_indices[s], chosen_cand], dim=1)
+            prev_node_ids = torch.cat([spine_slot, branch_slots], dim=1)
+        else:
+            prev_scores = top_scores
+            prev_cand_idx = chosen_cand
+            prev_node_ids = branch_slots
 
     token_ids = torch.cat(token_chunks, dim=1)
     parent_idx = torch.cat(parent_chunks, dim=1)
     depth = torch.cat(depth_chunks, dim=1)
     attn_mask = build_tree_ancestor_mask(parent_idx)
+    ancestor_bits = pack_tree_ancestor_bits(attn_mask) if token_ids.shape[1] <= 32 else None
 
     return DraftTreeBatch(
         token_ids=token_ids,
         parent_idx=parent_idx,
         depth=depth,
         attn_mask=attn_mask,
+        ancestor_bits=ancestor_bits,
         linear_draft_ids=linear_draft_ids,
         linear_confidences=linear_confidences,
     )
-
-
-def tree_masked_local_attention(
-    q: torch.Tensor,  # [R, M, H_q, D]
-    k: torch.Tensor,  # [R, M, H_kv, D]
-    v: torch.Tensor,  # [R, M, H_kv, D]
-    tree_mask: torch.Tensor,  # [R, M, M] bool
-    sm_scale: float,
-    soft_cap: float | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact masked local self-attention over the M tree nodes.
-
-    Returns:
-        out_tree: [R, M, H_q, D] (float32)
-        lse_tree: [R, M, H_q]    (float32 natural log-sum-exp)
-    """
-    r, m, h_q, d = q.shape
-    h_kv = k.shape[2]
-    gqa = h_q // h_kv
-
-    # Expand KV heads to match Q heads (GQA 16:1 on Muse Glimmer 1.5).
-    k_exp = k.unsqueeze(3).expand(r, m, h_kv, gqa, d).reshape(r, m, h_q, d)
-    v_exp = v.unsqueeze(3).expand(r, m, h_kv, gqa, d).reshape(r, m, h_q, d)
-
-    # [R, H_q, M, D]
-    qt = q.transpose(1, 2).float()
-    kt = k_exp.transpose(1, 2).float()
-    vt = v_exp.transpose(1, 2).float()
-
-    scores = torch.matmul(qt, kt.transpose(-1, -2)) * sm_scale  # [R, H_q, M, M]
-    if soft_cap is not None and soft_cap > 0.0:
-        scores = torch.tanh(scores / soft_cap) * soft_cap
-    mask_4d = tree_mask.unsqueeze(1)  # [R, 1, M, M]
-    scores = scores.masked_fill(~mask_4d, float("-inf"))
-
-    lse = torch.logsumexp(scores, dim=-1)  # [R, H_q, M]
-    weights = torch.exp(scores - lse.unsqueeze(-1))
-    weights = torch.where(mask_4d, weights, torch.zeros_like(weights))
-    out = torch.matmul(weights, vt)  # [R, H_q, M, D]
-
-    return out.transpose(1, 2), lse.transpose(1, 2)
-
-
-def merge_prefix_and_tree_attention(
-    out_prefix: torch.Tensor,  # [R*M, H_q, D]
-    lse_prefix: torch.Tensor,  # [R*M, H_q]
-    q_tree: torch.Tensor,  # [R, M, H_q, D]
-    k_tree: torch.Tensor,  # [R, M, H_kv, D]
-    v_tree: torch.Tensor,  # [R, M, H_kv, D]
-    tree_mask: torch.Tensor,  # [R, M, M]
-    sm_scale: float,
-    soft_cap: float | None = None,
-) -> torch.Tensor:
-    """Combine cached-prefix RPA output with exact tree-masked local attention."""
-    r, m, h_q, d = q_tree.shape
-    out_tree, lse_tree = tree_masked_local_attention(
-        q_tree, k_tree, v_tree, tree_mask, sm_scale, soft_cap=soft_cap
-    )
-    combined_out, _ = merge_attn_results(
-        out_prefix.float(),
-        lse_prefix.float(),
-        out_tree.reshape(r * m, h_q, d),
-        lse_tree.reshape(r * m, h_q),
-    )
-    return combined_out.to(q_tree.dtype)
 
 
 def verify_dflash2_tree_greedy(
@@ -335,13 +352,15 @@ def verify_dflash2_tree_greedy_tensors(
     tree: DraftTreeBatch,
     target_next_tokens: torch.Tensor,
     invalid_token_id: int = -1,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool]:
     """Tensor-returning wrapper around ``verify_dflash2_tree_greedy``.
 
     Returns:
         accepted_tokens: ``[R, M]`` int32 padded with ``invalid_token_id``
         num_accepted: ``[R]`` int32 accepted token counts (1..M)
         accepted_path_idx: ``[R, M]`` int32 winning tree node indices (0-padded)
+        needs_compact: False when every request's winning path stayed strictly
+            on the contiguous spine ``[0, 1, ..., L-1]`` (zero KV compaction!).
     """
     num_reqs, tree_size = tree.token_ids.shape
     all_tokens, all_nodes = verify_dflash2_tree_greedy(
@@ -356,13 +375,108 @@ def verify_dflash2_tree_greedy_tensors(
     )
     cnt_out = torch.zeros((num_reqs,), dtype=torch.int32)
     path_out = torch.zeros((num_reqs, tree_size), dtype=torch.int32)
+    needs_compact = False
     for r, (toks, nodes) in enumerate(zip(all_tokens, all_nodes, strict=True)):
         n_t = min(len(toks), tree_size)
         n_p = min(len(nodes), tree_size)
         tok_out[r, :n_t] = torch.tensor(toks[:n_t], dtype=torch.int32)
         cnt_out[r] = n_t
         path_out[r, :n_p] = torch.tensor(nodes[:n_p], dtype=torch.int32)
-    return tok_out.to(device), cnt_out.to(device), path_out.to(device)
+        if not needs_compact:
+            for idx_pos, node_id in enumerate(nodes[:n_p]):
+                if node_id != idx_pos:
+                    needs_compact = True
+                    break
+    return tok_out.to(device), cnt_out.to(device), path_out.to(device), needs_compact
+
+
+def verify_dflash2_tree_greedy_device(
+    tree_token_ids: torch.Tensor,  # [R, T]
+    tree_parent: torch.Tensor,  # [R, T]
+    target_next_tokens: torch.Tensor,  # [R, T]
+    invalid_token_id: int = -1,
+    max_accept_len: int = 16,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """100% on-device XLA-compilable exact lossless greedy tree verifier.
+
+    Zero CPU/D2H synchronization so async scheduling stays fully pipelined.
+
+    Returns:
+        accepted_tokens: ``[R, T]`` int32 padded with ``invalid_token_id``
+        accepted_path_idx: ``[R, max_accept_len]`` int32 winning node indices (0-padded)
+    """
+    num_reqs, tree_size = tree_token_ids.shape
+    device = target_next_tokens.device
+    t_ids = tree_token_ids.to(torch.int32)
+    t_par = tree_parent.to(torch.int32)
+    t_next = target_next_tokens.to(torch.int32)
+
+    u = torch.zeros((num_reqs, 1), dtype=torch.long, device=device)
+    alive = torch.ones((num_reqs, 1), dtype=torch.bool, device=device)
+    inv = torch.full((num_reqs, 1), invalid_token_id, dtype=torch.int32, device=device)
+    zero_idx = torch.zeros((num_reqs, 1), dtype=torch.int32, device=device)
+
+    n_steps = min(max_accept_len, tree_size)
+    tok_steps: list[torch.Tensor] = []
+    path_steps: list[torch.Tensor] = [zero_idx]
+    for _ in range(n_steps):
+        pred = t_next.gather(1, u)
+        tok_steps.append(torch.where(alive, pred, inv))
+        is_match = (t_par == u.to(torch.int32)) & (t_ids == pred)
+        has_match = is_match.any(dim=1, keepdim=True)
+        matched_child = is_match.to(torch.int32).argmax(dim=1, keepdim=True)
+        still_alive = alive & has_match
+        u = torch.where(still_alive, matched_child.to(torch.long), u)
+        path_steps.append(
+            torch.where(still_alive, matched_child.to(torch.int32), zero_idx)
+        )
+        alive = still_alive
+
+    accepted_tokens = torch.cat(tok_steps, dim=1)
+    accepted_path_idx = torch.cat(path_steps[:-1], dim=1)
+    if n_steps < tree_size:
+        accepted_tokens = F.pad(
+            accepted_tokens, (0, tree_size - n_steps), value=invalid_token_id
+        )
+    return accepted_tokens, accepted_path_idx
+
+
+_TREE_KV_COMPACT_OP = None
+
+
+def _get_tree_kv_compact_op():
+    """Return a donated in-place JAX custom op for 5D paged KV compaction.
+
+    Donating ``kv_cache`` (arg 0) lets XLA alias the scatter in place, cutting
+    52-layer compaction on TPU v6e-1 from ~2.61 ms to ~0.50 ms.
+    """
+    global _TREE_KV_COMPACT_OP
+    if _TREE_KV_COMPACT_OP is not None:
+        return _TREE_KV_COMPACT_OP
+    import jax
+    from torch.tpu import pallas
+
+    def _jax_compact_5d(kv_cache, src_pages, src_offs, dst_pages, dst_offs):
+        gathered = kv_cache[src_pages, src_offs]
+        return kv_cache.at[dst_pages, dst_offs].set(gathered)
+
+    _jax_compact_5d.__annotations__ = {
+        "kv_cache": jax.Array,
+        "src_pages": jax.Array,
+        "src_offs": jax.Array,
+        "dst_pages": jax.Array,
+        "dst_offs": jax.Array,
+        "return": jax.Array,
+    }
+
+    op = pallas.jax_op(
+        "pallas::tree_kv_compact_5d",
+        _jax_compact_5d,
+        donate_argnums=(0,),
+    )
+    op.register_fake(lambda kv_cache, *args: torch.empty_like(kv_cache))
+    _TREE_KV_COMPACT_OP = op
+    return op
 
 
 def compact_tree_kv_cache_5d(
@@ -372,29 +486,42 @@ def compact_tree_kv_cache_5d(
     accepted_path_idx: torch.Tensor,
 ) -> None:
     """Compact winning Tree-DFlash2 KV entries into contiguous slots
-    ``prefix_len .. prefix_len + T - 1`` inside a 5D TPU RPA v3 KV cache.
+    ``prefix_len .. prefix_len + M - 1`` inside a 5D TPU paged KV cache.
     """
     if kv_cache.ndim != 5:
         return
-    num_reqs, tree_size = accepted_path_idx.shape
+    num_reqs, compact_len = accepted_path_idx.shape
     page_size = int(kv_cache.shape[1])
     if block_tables.ndim == 1:
         max_blocks = block_tables.shape[0] // max(1, prefix_lens.shape[0])
         bt_2d = block_tables.view(-1, max_blocks)
     else:
         bt_2d = block_tables
+    max_col = bt_2d.shape[1] - 1
 
     req_rows = torch.arange(num_reqs, device=kv_cache.device, dtype=torch.long)[:, None]
-    offsets = torch.arange(tree_size, device=kv_cache.device, dtype=torch.long)[None, :]
+    offsets = torch.arange(compact_len, device=kv_cache.device, dtype=torch.long)[None, :]
     p_lens = prefix_lens[:num_reqs].to(torch.long)[:, None]
 
     src_pos = p_lens + accepted_path_idx.to(torch.long)
     dst_pos = p_lens + offsets
 
-    src_pages = bt_2d[req_rows, src_pos // page_size].to(torch.long)
+    src_pages = bt_2d[req_rows, (src_pos // page_size).clamp(max=max_col)].to(torch.long)
     src_offs = src_pos % page_size
-    dst_pages = bt_2d[req_rows, dst_pos // page_size].to(torch.long)
+    dst_pages = bt_2d[req_rows, (dst_pos // page_size).clamp(max=max_col)].to(torch.long)
     dst_offs = dst_pos % page_size
+
+    if kv_cache.device.type == "tpu":
+        op = _get_tree_kv_compact_op()
+        new_kv = op(
+            kv_cache,
+            src_pages.to(torch.int32),
+            src_offs.to(torch.int32),
+            dst_pages.to(torch.int32),
+            dst_offs.to(torch.int32),
+        )
+        kv_cache.copy_(new_kv)
+        return
 
     # Read all winning rows before writing back (safe under arbitrary permutations).
     gathered = kv_cache[src_pages, src_offs].clone()
@@ -404,26 +531,32 @@ def compact_tree_kv_cache_5d(
 def compact_tree_aux_hidden(
     aux_hidden_states: list[torch.Tensor],
     accepted_path_idx: torch.Tensor,
+    tree_size: int | None = None,
 ) -> list[torch.Tensor]:
-    """Reorder the first ``R * T`` rows of each target aux hidden state tensor
-    along ``accepted_path_idx [R, T]`` so DFlash2 context-KV updates write
+    """Reorder the first ``R * M`` rows of each target aux hidden state tensor
+    along ``accepted_path_idx [R, M]`` so DFlash2 context-KV updates write
     only the winning root-to-leaf path in contiguous order.
     """
     if not aux_hidden_states:
         return aux_hidden_states
-    num_reqs, tree_size = accepted_path_idx.shape
-    n_tree_tokens = num_reqs * tree_size
+    num_reqs, compact_len = accepted_path_idx.shape
+    stride = tree_size if tree_size is not None else compact_len
+    n_tree_tokens = num_reqs * stride
     base = (
         torch.arange(num_reqs, device=accepted_path_idx.device, dtype=torch.long)[:, None]
-        * tree_size
+        * stride
     )
-    flat_idx = (base + accepted_path_idx.to(torch.long)).reshape(-1)
+    src_idx = (base + accepted_path_idx.to(torch.long)).reshape(-1)
+    dst_idx = (
+        base
+        + torch.arange(compact_len, device=accepted_path_idx.device, dtype=torch.long)[None, :]
+    ).reshape(-1)
     compacted: list[torch.Tensor] = []
     for h in aux_hidden_states:
         if h.shape[0] < n_tree_tokens:
             compacted.append(h)
             continue
         out = h.clone()
-        out[:n_tree_tokens] = h[flat_idx]
+        out[dst_idx] = h[src_idx]
         compacted.append(out)
     return compacted

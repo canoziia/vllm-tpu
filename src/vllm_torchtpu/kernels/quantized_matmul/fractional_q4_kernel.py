@@ -54,6 +54,7 @@ from vllm_torchtpu.kernels.quantized_matmul.util import next_multiple
 
 GROUP_SIZE = 256
 MXU_SIZE = 256
+SWIGLU_PAIR_HALF_BN = 768  # Exact divisor of 19968 (26 * 768) & 128/256-aligned; fastest at M=8..128
 
 
 class FractionalQ4TunedConfig(NamedTuple):
@@ -129,7 +130,9 @@ def select_tuned_config(
         elif n_out == 8704:
             target_bn = 2176
         elif n_out == 6656:
-            target_bn = 6656
+            # o_proj (G=16) double-buffers 4 N-tiles (bn=1664) for full DMA/MXU overlap;
+            # down_proj (G=78) double-buffers across 13 K-tiles (bn=6656).
+            target_bn = 6656 if n_groups > 16 else 1664
         else:
             target_bn = 4096
     elif n_batch <= 64:
@@ -141,7 +144,7 @@ def select_tuned_config(
         elif n_out == 8704:
             target_bn = 2176
         elif n_out == 6656:
-            target_bn = 6656 if n_groups > 16 else 3328
+            target_bn = 6656 if n_groups > 16 else 1664
         else:
             target_bn = 4096
     else:
@@ -154,9 +157,12 @@ def select_tuned_config(
         if n_out == 39936:
             target_bn = 1664 if n_batch <= 128 else 3328
         elif n_out == 8704:
-            target_bn = 4352
+            target_bn = 2176 if n_batch <= 128 else 4352
         elif n_out == 6656:
-            target_bn = 6656 if n_groups > 16 else 3328
+            if n_groups > 16:
+                target_bn = 3328 if n_batch <= 128 else 6656
+            else:
+                target_bn = 1664 if n_batch <= 128 else 3328
         else:
             target_bn = 4096
 
@@ -367,6 +373,75 @@ def _pallas_unpack_perchannel_int8(
         ),
     )(w_pack, ws_p, wz_p)
     return w_i8[:, :orig_n], s_8[0, :orig_n]
+
+
+def _pallas_unpack_perchannel_int8_swiglu(
+    w_pack: jax.Array,  # [G, 128, 2 * N_half] int8, tile-paired per half_bn
+    ws_2d: jax.Array,  # [G, 2 * N_half] bf16
+    wz_2d: jax.Array,  # [G, 2 * N_half] bf16
+    half_bn: int = SWIGLU_PAIR_HALF_BN,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Unpack tile-paired int4 gate/up weights directly into contiguous
+    ``(w_gate_i8 [K, N_half], w_up_i8 [K, N_half], s_gate [N_half], s_up [N_half])``
+    so large prefill GEMMs never pay a 4D reshape/transpose on [M, 2*N_half].
+    """
+    n_groups, _, orig_n = w_pack.shape
+    k_in = n_groups * GROUP_SIZE
+    bn = 2 * half_bn
+    n_half = orig_n // 2
+    n_tiles = n_half // half_bn
+    g_pad = next_multiple(n_groups, 8)
+    ws_p = jnp.pad(ws_2d, ((0, g_pad - n_groups), (0, 0))) if g_pad > n_groups else ws_2d
+    wz_p = jnp.pad(wz_2d, ((0, g_pad - n_groups), (0, 0))) if g_pad > n_groups else wz_2d
+
+    def unpack_kernel(w_r, ws_r, wz_r, wg_out_r, wu_out_r, sg_out_r, su_out_r):
+        ws_v = ws_r[:n_groups, :].astype(jnp.float32)
+        wz_v = wz_r[:n_groups, :].astype(jnp.float32)
+        v_lo = jnp.abs(jnp.float32(-8.0) * ws_v + wz_v)
+        v_hi = jnp.abs(jnp.float32(7.0) * ws_v + wz_v)
+        max_abs = jnp.maximum(
+            jnp.max(jnp.maximum(v_lo, v_hi), axis=0, keepdims=True),
+            jnp.float32(1e-12),
+        )
+        eff_s = max_abs * jnp.float32(1.0 / 127.0)
+        inv_eff_s = jnp.float32(127.0) / max_abs
+        sg_out_r[...] = jnp.broadcast_to(eff_s[:, :half_bn], (8, half_bn))
+        su_out_r[...] = jnp.broadcast_to(eff_s[:, half_bn:], (8, half_bn))
+        ws_norm = (ws_v * inv_eff_s).astype(jnp.bfloat16)
+        wz_norm = (wz_v * inv_eff_s).astype(jnp.bfloat16)
+        for g in range(n_groups):
+            w_bf = pltpu.bitcast(w_r[g], jnp.int4).astype(jnp.bfloat16)
+            w_sc = w_bf * ws_norm[g : g + 1, :] + wz_norm[g : g + 1, :]
+            w_q = jnp.clip(jnp.rint(w_sc.astype(jnp.float32)), -127.0, 127.0).astype(jnp.int8)
+            wg_out_r[g * GROUP_SIZE : (g + 1) * GROUP_SIZE, :] = w_q[:, :half_bn]
+            wu_out_r[g * GROUP_SIZE : (g + 1) * GROUP_SIZE, :] = w_q[:, half_bn:]
+
+    wg_i8, wu_i8, sg_8, su_8 = pl.pallas_call(
+        unpack_kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((k_in, n_half), jnp.int8),
+            jax.ShapeDtypeStruct((k_in, n_half), jnp.int8),
+            jax.ShapeDtypeStruct((8, n_half), jnp.float32),
+            jax.ShapeDtypeStruct((8, n_half), jnp.float32),
+        ),
+        grid=(n_tiles,),
+        in_specs=[
+            pl.BlockSpec((n_groups, GROUP_SIZE // 2, bn), lambda n_i: (0, 0, n_i)),
+            pl.BlockSpec((g_pad, bn), lambda n_i: (0, n_i)),
+            pl.BlockSpec((g_pad, bn), lambda n_i: (0, n_i)),
+        ],
+        out_specs=(
+            pl.BlockSpec((k_in, half_bn), lambda n_i: (0, n_i)),
+            pl.BlockSpec((k_in, half_bn), lambda n_i: (0, n_i)),
+            pl.BlockSpec((8, half_bn), lambda n_i: (0, n_i)),
+            pl.BlockSpec((8, half_bn), lambda n_i: (0, n_i)),
+        ),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            vmem_limit_bytes=min(get_device_vmem_limit(), 80 * 1024 * 1024),
+        ),
+    )(w_pack, ws_p, wz_p)
+    return wg_i8, wu_i8, sg_8[0], su_8[0]
 
 
 def _should_use_xla_prefill_mxu(orig_m: int, orig_n: int, orig_k: int) -> bool:
@@ -661,6 +736,184 @@ def fractional_q4_matmul_w4a8(
             out = pallas_fn(x_in, xs_128, inv_xs_128, w_pack, ws_3d, wz_3d)
 
     return out[:orig_m, :orig_n]
+
+
+@jax.jit(
+    static_argnames=[
+        "group_size",
+        "half_bn",
+    ]
+)
+def fractional_q4_matmul_w4a8_swiglu(
+    x: jax.Array,  # [M, K] bf16
+    w_pack: jax.Array,  # [G, 128, 2 * N_half] int8, tile-paired [gate_tile, up_tile] per half_bn
+    w_scale: jax.Array,  # [G, 2 * N_half] or [g_tiles, g_blk_pad, 2 * N_half] bf16
+    w_zp_scaled: jax.Array,  # [G, 2 * N_half] or [g_tiles, g_blk_pad, 2 * N_half] bf16
+    *,
+    group_size: int = GROUP_SIZE,
+    half_bn: int = SWIGLU_PAIR_HALF_BN,
+) -> jax.Array:
+    """Fused W4A8 gate_up_proj + SiLU(gate) * up Pallas TPU kernel.
+
+    Weights are tile-paired once at load time into ``n_tiles = N_half // half_bn``
+    contiguous blocks of width ``bn = 2 * half_bn`` where ``[0:half_bn]`` is gate
+    and ``[half_bn:2*half_bn]`` is up. The K-group inner loop performs ONE single
+    ``bitcast(int4)->int8 + dot_general`` on ``[256, bn]`` per group and computes
+    ``silu(gate) * up`` in FP32 VREGs before storing half as many output bytes.
+    """
+    orig_m, orig_k = x.shape
+    n_groups, half_gs, orig_n = w_pack.shape
+    assert half_gs * 2 == group_size
+    assert orig_k == n_groups * group_size
+    assert orig_n % (2 * half_bn) == 0, f"orig_n={orig_n} must divide 2*half_bn={2 * half_bn}"
+    n_half = orig_n // 2
+    bn = 2 * half_bn
+    n_tiles = n_half // half_bn
+
+    x_in = x.astype(jnp.bfloat16) if x.dtype != jnp.bfloat16 else x
+
+    if _should_use_xla_prefill_mxu(orig_m, orig_n, orig_k):
+        with jax.named_scope(f"fractional_q4_w4a8_swiglu_mxu_m{orig_m}_n{n_half}_k{orig_k}"):
+            ws_2d = _recover_2d_scales(w_scale, n_groups)
+            wz_2d = _recover_2d_scales(w_zp_scaled, n_groups)
+            wg_i8, wu_i8, sg, su = _pallas_unpack_perchannel_int8_swiglu(
+                w_pack, ws_2d, wz_2d, half_bn=half_bn
+            )
+            amax = jnp.max(jnp.abs(x_in), axis=-1, keepdims=True)
+            xs = jnp.maximum(
+                amax.astype(jnp.float32) * jnp.float32(1.0 / 127.0),
+                jnp.float32(2.0**-24),
+            )
+            inv_xs = (jnp.float32(1.0) / xs).astype(jnp.bfloat16)
+            xq = jnp.clip(
+                jnp.rint((x_in * inv_xs).astype(jnp.float32)), -127.0, 127.0
+            ).astype(jnp.int8)
+            dot_g = jax.lax.dot_general(
+                xq, wg_i8, (((1,), (0,)), ((), ())), preferred_element_type=jnp.int32
+            )
+            dot_u = jax.lax.dot_general(
+                xq, wu_i8, (((1,), (0,)), ((), ())), preferred_element_type=jnp.int32
+            )
+            gv = (dot_g.astype(jnp.float32) * sg[None, :]) * xs
+            uv = (dot_u.astype(jnp.float32) * su[None, :]) * xs
+            return (gv * jax.nn.sigmoid(gv) * uv).astype(x.dtype)
+
+    force_fp32 = os.environ.get("VLLM_TPU_FQ4_FP32_ACC", "0") == "1"
+    if orig_m <= 8:
+        bm = 8
+        acc_bf16 = False
+    elif orig_m <= 16:
+        bm = 16
+        acc_bf16 = False
+    elif orig_m <= 32:
+        bm = 32
+        acc_bf16 = False
+    elif orig_m <= 64:
+        bm = 64
+        acc_bf16 = not force_fp32
+    else:
+        bm = 512 if orig_m >= 512 else (256 if orig_m >= 256 else 128)
+        acc_bf16 = not force_fp32
+
+    g_blk = n_groups
+    g_blk_pad = next_multiple(g_blk, 8)
+    gsum_pad = next_multiple(g_blk, 128)
+    padded_m = next_multiple(orig_m, bm)
+    if padded_m > orig_m:
+        x_in = jnp.pad(x_in, ((0, padded_m - orig_m), (0, 0)))
+
+    ws_3d = _prepare_scale_blocks(w_scale, 1, g_blk, g_blk_pad, n_groups)
+    wz_3d = _prepare_scale_blocks(w_zp_scaled, 1, g_blk, g_blk_pad, n_groups)
+
+    m_tiles = padded_m // bm
+    vmem_limit = min(get_device_vmem_limit(), 80 * 1024 * 1024)
+
+    def kernel_swiglu_single_k(x_r, w_r, ws_r, wz_r, out_r, xq_s, xgs_s, xs_s):
+        n_i = pl.program_id(1)
+
+        @pl.when(n_i == 0)
+        def _quant_x():
+            xv = x_r[...].astype(jnp.float32)
+            amax = jnp.max(jnp.abs(xv), axis=-1, keepdims=True)
+            xs = jnp.maximum(amax / 127.0, jnp.float32(2.0**-24))
+            xs_s[...] = jnp.broadcast_to(xs, (bm, 128))
+            inv_xs = 1.0 / xs
+            gsums = []
+            for i in range(g_blk):
+                xq_i = jnp.clip(
+                    jnp.rint(xv[:, i * group_size : (i + 1) * group_size] * inv_xs),
+                    -127.0,
+                    127.0,
+                ).astype(jnp.int8)
+                xq_s[i, :, :] = xq_i
+                gsums.append(
+                    jnp.sum(xq_i.astype(jnp.int32), axis=-1, keepdims=True).astype(
+                        jnp.bfloat16
+                    )
+                )
+            if g_blk_pad > g_blk:
+                gsums.append(jnp.zeros((bm, g_blk_pad - g_blk), dtype=jnp.bfloat16))
+            xgs_s[:, :g_blk_pad] = jnp.concatenate(gsums, axis=-1)
+
+        ws_v = ws_r[0]
+        wz_v = wz_r[0]
+        xgs_v = xgs_s[:, :g_blk_pad]
+        xs_v = xs_s[:, :1]
+        acc_dtype = jnp.bfloat16 if acc_bf16 else jnp.float32
+        acc = jnp.zeros((bm, bn), dtype=acc_dtype)
+        for i in range(g_blk):
+            w_i8 = pltpu.bitcast(w_r[i], jnp.int4).astype(jnp.int8)
+            dot = jax.lax.dot_general(
+                xq_s[i],
+                w_i8,
+                (((1,), (0,)), ((), ())),
+                preferred_element_type=jnp.int32,
+            )
+            if acc_bf16:
+                acc = acc + dot.astype(jnp.bfloat16) * ws_v[i : i + 1, :]
+            else:
+                acc = (
+                    acc
+                    + dot.astype(jnp.float32) * ws_v[i : i + 1, :].astype(jnp.float32)
+                )
+        zp = jax.lax.dot_general(
+            xgs_v,
+            wz_v[:g_blk_pad, :],
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+        val = (acc.astype(jnp.float32) + zp) * xs_v
+        gv = val[:, :half_bn]
+        uv = val[:, half_bn:]
+        out_r[...] = (gv * jax.nn.sigmoid(gv) * uv).astype(out_r.dtype)
+
+    pallas_fn = pl.pallas_call(
+        kernel_swiglu_single_k,
+        out_shape=jax.ShapeDtypeStruct((padded_m, n_half), x.dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            grid=(m_tiles, n_tiles),
+            in_specs=[
+                pl.BlockSpec((bm, orig_k), lambda m_i, n_i: (m_i, 0)),
+                pl.BlockSpec((g_blk, half_gs, bn), lambda m_i, n_i: (0, 0, n_i)),
+                pl.BlockSpec((1, g_blk_pad, bn), lambda m_i, n_i: (0, 0, n_i)),
+                pl.BlockSpec((1, g_blk_pad, bn), lambda m_i, n_i: (0, 0, n_i)),
+            ],
+            out_specs=pl.BlockSpec((bm, half_bn), lambda m_i, n_i: (m_i, n_i)),
+            scratch_shapes=[
+                pltpu.VMEM((g_blk, bm, group_size), jnp.int8),
+                pltpu.VMEM((bm, gsum_pad), jnp.bfloat16),
+                pltpu.VMEM((bm, 128), jnp.float32),
+            ],
+        ),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel", "arbitrary"),
+            vmem_limit_bytes=vmem_limit,
+        ),
+    )
+    with jax.named_scope(f"fractional_q4_w4a8_swiglu_m{bm}_n{half_bn}_g{g_blk}"):
+        out = pallas_fn(x_in, w_pack, ws_3d, wz_3d)
+    return out[:orig_m, :n_half]
 
 
 @jax.jit(

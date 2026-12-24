@@ -5217,7 +5217,9 @@ class TPUModelRunner(GPUModelRunner):
                     f"max={trace_kwargs['max_kv_len']}"
                 )
 
-            active_tree_state: tuple[Any, torch.Tensor, torch.Tensor] | None = None
+            active_tree_state: tuple[
+                Any, list[tuple[list[torch.Tensor], torch.Tensor, torch.Tensor]]
+            ] | None = None
             positions_for_forward = self.position_ids
             tree_md_items: list[Any] = []
             if (
@@ -5239,7 +5241,10 @@ class TPUModelRunner(GPUModelRunner):
                 active_tree = self.drafter.pop_active_tree_for_chunk(
                     chunk_req_ids, chunk_qlens, draft_input_ids_src
                 )
-                if active_tree is not None:
+                if (
+                    active_tree is not None
+                    and active_tree.ancestor_bits is not None
+                ):
                     tree_size = int(active_tree.depth.shape[1])
                     n_tree_tokens = num_reqs * tree_size
                     # Rewrite active tree query positions to base_pos + depth[r, node].
@@ -5251,32 +5256,121 @@ class TPUModelRunner(GPUModelRunner):
                     ).reshape(-1)
                     positions_for_forward = self.position_ids.clone()
                     positions_for_forward[:n_tree_tokens] = tree_pos
-                    # Attach ancestor_mask & committed prefix_lens onto every
-                    # target AttentionMetadata layer so _run_tree_dflash2_forward runs.
-                    md_items = (
-                        list(attn_metadata.values())
-                        if isinstance(attn_metadata, dict)
-                        else [attn_metadata]
-                    )
-                    first_prefix_lens = None
-                    first_block_tables = None
-                    for md_item in md_items:
-                        if md_item is None or not hasattr(md_item, "seq_lens"):
-                            continue
-                        p_lens = torch.clamp(
-                            cast(torch.Tensor, md_item.seq_lens) - tree_size, min=0
+
+                    # Pad [num_reqs, T] ancestor_bits & depths to [seq_lens_rows * T]
+                    # so `tree_ancestor_bits.shape[0] // max_num_seqs == tree_size`
+                    # matches `kv_lens.shape[0]` in single-pass Pallas tree RPA.
+                    seq_lens_rows = padded_num_reqs
+                    if isinstance(attn_metadata, dict):
+                        for md_item in attn_metadata.values():
+                            if md_item is not None and hasattr(md_item, "seq_lens"):
+                                seq_lens_rows = int(md_item.seq_lens.shape[0])
+                                break
+                    elif attn_metadata is not None and hasattr(attn_metadata, "seq_lens"):
+                        seq_lens_rows = int(attn_metadata.seq_lens.shape[0])
+
+                    bits_2d = active_tree.ancestor_bits.to(torch.int32)
+                    depths_2d = active_tree.depth.to(torch.int32)
+                    if seq_lens_rows > num_reqs:
+                        pad_rows = seq_lens_rows - num_reqs
+                        bits_2d = torch.nn.functional.pad(
+                            bits_2d, (0, 0, 0, pad_rows), value=0
                         )
-                        md_item.tree_ancestor_mask = active_tree.ancestor_mask
-                        md_item.tree_prefix_lens = p_lens
-                        tree_md_items.append(md_item)
-                        if first_prefix_lens is None:
-                            first_prefix_lens = p_lens
-                            first_block_tables = cast(torch.Tensor, md_item.block_tables)
-                    if first_prefix_lens is not None and first_block_tables is not None:
+                        depths_2d = torch.nn.functional.pad(
+                            depths_2d, (0, 0, 0, pad_rows), value=0
+                        )
+                    flat_bits = bits_2d.reshape(-1)
+                    flat_depths = depths_2d.reshape(-1)
+
+                    # Build per-KV-group compaction plan so hybrid KV configs
+                    # (e.g. Global INT8 + SWA BF16) compact each group using its
+                    # own exact block_tables rather than mixing groups.
+                    layer_kv_map = getattr(self, "_cached_target_layer_kv_map", None)
+                    if layer_kv_map is None:
+                        from vllm.config import get_layers_from_vllm_config
+                        from vllm.model_executor.layers.attention_layer_base import (
+                            AttentionLayerBase,
+                        )
+
+                        draft_layer_names: set[str] = set(
+                            getattr(self.drafter, "_draft_attn_layer_names", None) or ()
+                        )
+                        layer_kv_map = {}
+                        for lname, layer_mod in get_layers_from_vllm_config(
+                            self.vllm_config, AttentionLayerBase
+                        ).items():
+                            if lname in draft_layer_names:
+                                continue
+                            lkv = getattr(layer_mod, "kv_cache", None)
+                            kv_t = (
+                                lkv[0]
+                                if isinstance(lkv, (list, tuple)) and len(lkv) > 0
+                                else lkv
+                            )
+                            if isinstance(kv_t, torch.Tensor) and kv_t.ndim == 5:
+                                layer_kv_map[lname] = kv_t
+                        self._cached_target_layer_kv_map = layer_kv_map
+                        logger.info(
+                            "Tree-DFlash2 mapped %d target 5D KV caches (excluded %d draft layers).",
+                            len(layer_kv_map),
+                            len(draft_layer_names),
+                        )
+
+                    kv_groups_by_bt: dict[
+                        int, tuple[list[torch.Tensor], torch.Tensor, torch.Tensor]
+                    ] = {}
+                    seen_group_kv: set[tuple[int, int]] = set()
+                    if isinstance(attn_metadata, dict):
+                        for lname, md_item in attn_metadata.items():
+                            if md_item is None or not hasattr(md_item, "seq_lens"):
+                                continue
+                            md_item.tree_ancestor_bits = flat_bits
+                            md_item.tree_depths = flat_depths
+                            tree_md_items.append(md_item)
+                            kv_t = layer_kv_map.get(lname)
+                            if (
+                                kv_t is not None
+                                and md_item.block_tables is not None
+                            ):
+                                bt = cast(torch.Tensor, md_item.block_tables)
+                                bt_key = id(bt)
+                                pair_key = (bt_key, id(kv_t))
+                                if pair_key not in seen_group_kv:
+                                    seen_group_kv.add(pair_key)
+                                    if bt_key not in kv_groups_by_bt:
+                                        p_lens = torch.clamp(
+                                            cast(torch.Tensor, md_item.seq_lens) - tree_size,
+                                            min=0,
+                                        )
+                                        kv_groups_by_bt[bt_key] = ([], bt, p_lens)
+                                    kv_groups_by_bt[bt_key][0].append(kv_t)
+                    elif attn_metadata is not None and hasattr(attn_metadata, "seq_lens"):
+                        attn_metadata.tree_ancestor_bits = flat_bits
+                        attn_metadata.tree_depths = flat_depths
+                        tree_md_items.append(attn_metadata)
+                        if attn_metadata.block_tables is not None:
+                            p_lens = torch.clamp(
+                                cast(torch.Tensor, attn_metadata.seq_lens) - tree_size,
+                                min=0,
+                            )
+                            all_kvs = list(layer_kv_map.values())
+                            if all_kvs:
+                                kv_groups_by_bt[id(attn_metadata.block_tables)] = (
+                                    all_kvs,
+                                    cast(torch.Tensor, attn_metadata.block_tables),
+                                    p_lens,
+                                )
+                    if kv_groups_by_bt:
+                        groups_list = list(kv_groups_by_bt.values())
+                        logger.info_once(
+                            "Tree-DFlash2 single-pass Pallas RPA active: T=%d, kv_groups=%d (layers=%s).",
+                            tree_size,
+                            len(groups_list),
+                            tuple(len(g[0]) for g in groups_list),
+                        )
                         active_tree_state = (
                             active_tree,
-                            first_prefix_lens,
-                            first_block_tables,
+                            groups_list,
                         )
             active_tree_states.append(active_tree_state)
 
@@ -5331,8 +5425,8 @@ class TPUModelRunner(GPUModelRunner):
                         )
             finally:
                 for md_item in tree_md_items:
-                    md_item.tree_ancestor_mask = None
-                    md_item.tree_prefix_lens = None
+                    md_item.tree_ancestor_bits = None
+                    md_item.tree_depths = None
             if self._routed_experts is not None:
                 self._routed_experts.take_forward(
                     num_tokens_padded, int(self.query_start_loc_np[num_reqs])
@@ -6397,15 +6491,10 @@ class TPUModelRunner(GPUModelRunner):
             and not do_sampling
             and not self.rejection_sampler.synthetic_mode
         ):
-            from vllm_torchtpu.spec_decode.tree_dflash2 import (
-                compact_tree_aux_hidden,
-                compact_tree_kv_cache_5d,
-                verify_dflash2_tree_greedy_tensors,
-            )
-
-            active_tree, tree_prefix_lens, tree_block_tables = active_tree_state
+            active_tree, tree_kv_groups = active_tree_state
             num_tree_reqs, tree_size = active_tree.token_ids.shape
             k_drafts = tree_size - 1
+            max_accept_len = getattr(self.drafter, "block_size", 16)
             if target_argmax is not None:
                 t_arg = target_argmax[: num_tree_reqs * k_drafts].view(
                     num_tree_reqs, k_drafts
@@ -6417,42 +6506,59 @@ class TPUModelRunner(GPUModelRunner):
                 )
             b_arg = bonus_token_ids[:num_tree_reqs].view(num_tree_reqs, 1)
             all_argmax = torch.cat([t_arg, b_arg], dim=1)
-            accepted_tokens, _, accepted_path_idx = verify_dflash2_tree_greedy_tensors(
-                active_tree, all_argmax, invalid_token_id=INVALID_TOKEN_ID
+
+            # 100% on-device compiled tree verification + per-group KV compaction
+            # + aux hidden compaction (ZERO CPU/D2H sync -> preserves async pipeline!).
+            aux_list = (
+                draft_chunk.aux_hidden_states
+                if (draft_chunk is not None and draft_chunk.aux_hidden_states)
+                else []
             )
-            # Compact winning root-to-leaf KV entries across all TARGET layers
-            # in a single compiled XLA graph (skipping DFlash2 drafter KV layers).
-            target_kv_caches = getattr(self, "_cached_target_kv_caches", None)
-            if target_kv_caches is None:
-                draft_kv_ids: set[int] = set()
-                draft_model = getattr(self.drafter, "draft_model", None)
-                if draft_model is not None:
-                    for mod in draft_model.modules():
-                        layer_kv = getattr(mod, "kv_cache", None)
-                        if isinstance(layer_kv, list):
-                            for c in layer_kv:
-                                if c is not None:
-                                    draft_kv_ids.add(id(c))
-                target_kv_caches = [
-                    kv_cache
-                    for kv_cache in self.kv_caches
-                    if kv_cache is not None
-                    and kv_cache.ndim == 5
-                    and id(kv_cache) not in draft_kv_ids
-                ]
-                self._cached_target_kv_caches = target_kv_caches
-            if target_kv_caches:
-                self._compact_tree_kv_caches_compiled(
-                    target_kv_caches,
-                    tree_block_tables,
-                    tree_prefix_lens,
-                    accepted_path_idx,
-                )
-            # Compact captured target aux hidden states for the drafter's
-            # context-KV update so the drafter also sees only the winning path.
-            if draft_chunk is not None and draft_chunk.aux_hidden_states:
-                draft_chunk.aux_hidden_states = compact_tree_aux_hidden(
-                    draft_chunk.aux_hidden_states, accepted_path_idx
+            # Deduplicate physical 5D KV tensors across HMA groups so every
+            # mutated tensor appears at most once in the @tpu_compile signature
+            # (zero aliased buffer donations), while each group indexes its
+            # own block_tables into those shared tensors.
+            unique_kvs: list[torch.Tensor] = []
+            kv_id_to_idx: dict[int, int] = {}
+            group_kv_indices: list[tuple[int, ...]] = []
+            group_bts: list[torch.Tensor] = []
+            group_pls: list[torch.Tensor] = []
+            for kvs, bt, pl in tree_kv_groups:
+                idxs: list[int] = []
+                for kv_t in kvs:
+                    kid = id(kv_t)
+                    if kid not in kv_id_to_idx:
+                        kv_id_to_idx[kid] = len(unique_kvs)
+                        unique_kvs.append(kv_t)
+                    idxs.append(kv_id_to_idx[kid])
+                group_kv_indices.append(tuple(idxs))
+                group_bts.append(bt)
+                group_pls.append(pl)
+            # Pre-register the donated KV compaction op outside Dynamo fullgraph.
+            from vllm_torchtpu.spec_decode.tree_dflash2 import _get_tree_kv_compact_op
+
+            _get_tree_kv_compact_op()
+            accepted_tokens, compacted_aux = self._verify_and_compact_tree_compiled(
+                active_tree.token_ids,
+                active_tree.parent_idx,
+                all_argmax,
+                unique_kvs,
+                tuple(group_kv_indices),
+                group_bts,
+                group_pls,
+                aux_list,
+                tree_size,
+                max_accept_len,
+                INVALID_TOKEN_ID,
+            )
+            if draft_chunk is not None and compacted_aux:
+                draft_chunk.aux_hidden_states = compacted_aux
+            expected_cols = max_draft_tokens + 1
+            if accepted_tokens.shape[1] < expected_cols:
+                accepted_tokens = torch.nn.functional.pad(
+                    accepted_tokens,
+                    (0, expected_cols - accepted_tokens.shape[1]),
+                    value=INVALID_TOKEN_ID,
                 )
             padded_rows = int(md.draft_lengths.shape[0])
             next_tokens = fit_rows(
@@ -10913,19 +11019,44 @@ class TPUModelRunner(GPUModelRunner):
         )
 
     @tpu_compile
-    def _compact_tree_kv_caches_compiled(
+    def _verify_and_compact_tree_compiled(
         self,
-        target_kv_caches: list[torch.Tensor],
-        block_tables: torch.Tensor,
-        prefix_lens: torch.Tensor,
-        accepted_path_idx: torch.Tensor,
-    ) -> None:
-        from vllm_torchtpu.spec_decode.tree_dflash2 import compact_tree_kv_cache_5d
+        tree_token_ids: torch.Tensor,
+        tree_parent: torch.Tensor,
+        all_argmax: torch.Tensor,
+        unique_kvs: list[torch.Tensor],
+        group_kv_indices: tuple[tuple[int, ...], ...],
+        group_bts: list[torch.Tensor],
+        group_pls: list[torch.Tensor],
+        aux_hidden_states: list[torch.Tensor],
+        tree_size: int,
+        max_accept_len: int,
+        invalid_token_id: int,
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        from vllm_torchtpu.spec_decode.tree_dflash2 import (
+            compact_tree_aux_hidden,
+            compact_tree_kv_cache_5d,
+            verify_dflash2_tree_greedy_device,
+        )
 
-        for kv_cache in target_kv_caches:
-            compact_tree_kv_cache_5d(
-                kv_cache, block_tables, prefix_lens, accepted_path_idx
+        accepted_tokens, accepted_path_idx = verify_dflash2_tree_greedy_device(
+            tree_token_ids,
+            tree_parent,
+            all_argmax,
+            invalid_token_id=invalid_token_id,
+            max_accept_len=max_accept_len,
+        )
+        for idxs, bt, pl in zip(group_kv_indices, group_bts, group_pls, strict=True):
+            for kv_idx in idxs:
+                compact_tree_kv_cache_5d(unique_kvs[kv_idx], bt, pl, accepted_path_idx)
+        compacted_aux = (
+            compact_tree_aux_hidden(
+                aux_hidden_states, accepted_path_idx, tree_size=tree_size
             )
+            if aux_hidden_states
+            else []
+        )
+        return accepted_tokens, compacted_aux
 
     def _forward_model_with_kwargs(
         self,

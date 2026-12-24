@@ -48,8 +48,10 @@ from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 
 from vllm_torchtpu.kernels.quantized_matmul.fractional_q4_kernel import (
     GROUP_SIZE,
+    SWIGLU_PAIR_HALF_BN,
     default_groups_per_step,
     fractional_q4_matmul_packed,
+    fractional_q4_matmul_w4a8_swiglu,
 )
 from vllm_torchtpu.layers.adapter.quantization.configs import (
     VllmQuantConfig,
@@ -78,6 +80,7 @@ _UNQUANTIZED_SUBSTRINGS = (
 
 _fq4_w4a8_op: Callable | None = None
 _fq4_w4a16_op: Callable | None = None
+_fq4_w4a8_swiglu_op: Callable | None = None
 _fq4_op_lock = Lock()
 
 
@@ -92,6 +95,15 @@ def _fq4_w4a8_jax(
     )
 
 
+def _fq4_w4a8_swiglu_jax(
+    x: jax.Array,
+    w_pack_i8: jax.Array,
+    w_scale: jax.Array,
+    w_zp_scaled: jax.Array,
+) -> jax.Array:
+    return fractional_q4_matmul_w4a8_swiglu(x, w_pack_i8, w_scale, w_zp_scaled)
+
+
 def _fq4_w4a16_jax(
     x: jax.Array,
     w_pack_i8: jax.Array,
@@ -104,9 +116,13 @@ def _fq4_w4a16_jax(
 
 
 def _ensure_fq4_ops() -> None:
-    """Register both W4A8 and W4A16 Pallas custom ops eagerly outside Dynamo."""
-    global _fq4_w4a8_op, _fq4_w4a16_op
-    if _fq4_w4a8_op is not None and _fq4_w4a16_op is not None:
+    """Register W4A8, fused SwiGLU W4A8, and W4A16 Pallas custom ops outside Dynamo."""
+    global _fq4_w4a8_op, _fq4_w4a16_op, _fq4_w4a8_swiglu_op
+    if (
+        _fq4_w4a8_op is not None
+        and _fq4_w4a16_op is not None
+        and _fq4_w4a8_swiglu_op is not None
+    ):
         return
     with _fq4_op_lock:
         if _fq4_w4a8_op is None:
@@ -120,6 +136,19 @@ def _ensure_fq4_ops() -> None:
 
             op.register_fake(_fake_w4a8)
             _fq4_w4a8_op = op
+        if _fq4_w4a8_swiglu_op is None:
+            op = pallas.jax_op(
+                "pallas::fractional_q4_w4a8_swiglu", _fq4_w4a8_swiglu_jax
+            )
+
+            def _fake_w4a8_swiglu(x, w_pack_i8, w_scale, w_zp_scaled):
+                del w_scale, w_zp_scaled
+                return torch.empty(
+                    x.shape[0], w_pack_i8.shape[2] // 2, dtype=x.dtype, device=x.device
+                )
+
+            op.register_fake(_fake_w4a8_swiglu)
+            _fq4_w4a8_swiglu_op = op
         if _fq4_w4a16_op is None:
             op = pallas.jax_op("pallas::fractional_q4_w4a16", _fq4_w4a16_jax)
 
@@ -131,6 +160,43 @@ def _ensure_fq4_ops() -> None:
 
             op.register_fake(_fake_w4a16)
             _fq4_w4a16_op = op
+
+
+def _get_fq4_swiglu_op() -> Callable:
+    op = _fq4_w4a8_swiglu_op
+    if op is None:
+        _ensure_fq4_ops()
+        op = _fq4_w4a8_swiglu_op
+    assert op is not None
+    return op
+
+
+def fractional_q4_linear_swiglu(
+    x: torch.Tensor,
+    w_pack_i8: torch.Tensor,
+    w_scale: torch.Tensor,
+    w_zp_scaled: torch.Tensor,
+) -> torch.Tensor:
+    """Invoke fused W4A8 gate_up + SiLU*up Pallas op returning [..., N // 2]."""
+    n_half = w_pack_i8.shape[2] // 2
+    orig_shape = (*x.shape[:-1], n_half)
+    x_2d = x.reshape(-1, x.shape[-1])
+    out_2d = _get_fq4_swiglu_op()(x_2d, w_pack_i8, w_scale, w_zp_scaled)
+    return out_2d.reshape(orig_shape)
+
+
+def _pair_swiglu_last_dim(t: torch.Tensor, half_bn: int) -> torch.Tensor:
+    """Interleave [gate, up] along last dim into tiles of [gate_tile, up_tile] (each half_bn)."""
+    n_total = t.shape[-1]
+    n_half = n_total // 2
+    n_tiles = n_half // half_bn
+    prefix = t.shape[:-1]
+    return (
+        t.reshape(*prefix, 2, n_tiles, half_bn)
+        .permute(*range(len(prefix)), len(prefix) + 1, len(prefix), len(prefix) + 2)
+        .reshape(*prefix, n_total)
+        .contiguous()
+    )
 
 
 def _get_fq4_op(quantize_activation: bool) -> Callable:
@@ -244,11 +310,13 @@ class VllmFractionalQ4LinearMethod(LinearMethodBase):
         linear_config: VllmQuantLinearConfig,
         *,
         quantize_activation: bool = True,
+        fuse_swiglu: bool = False,
     ) -> None:
         self.quant_config = quant_config
         self.linear_config = linear_config
         self.group_size = quant_config.group_size
         self.quantize_activation = quantize_activation
+        self.fuse_swiglu = fuse_swiglu
 
     def create_weights(
         self,
@@ -311,13 +379,32 @@ class VllmFractionalQ4LinearMethod(LinearMethodBase):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         _ensure_fq4_ops()
         orig_n = int(layer.weight_packed.shape[0])
+        n_groups = (int(layer.weight_packed.shape[1]) * 2) // self.group_size
         w_pack_i8, n_pad = _repack_hf_u8_to_kmajor_i8(
             layer.weight_packed.data, pad_n_align=128
         )
         w_scale_k, w_zp_k = _prepare_scales_and_zp(
             layer.weight_scale.data, layer.weight_offset.data, n_pad=n_pad
         )
+        can_fuse_swiglu = (
+            self.fuse_swiglu
+            and self.quantize_activation
+            and orig_n == n_pad
+            and orig_n % (2 * SWIGLU_PAIR_HALF_BN) == 0
+            and n_groups in (8, 16, 26)
+        )
+        if can_fuse_swiglu:
+            w_pack_i8 = fresh_buffer(
+                _pair_swiglu_last_dim(w_pack_i8, SWIGLU_PAIR_HALF_BN)
+            )
+            w_scale_k = fresh_buffer(
+                _pair_swiglu_last_dim(w_scale_k, SWIGLU_PAIR_HALF_BN)
+            )
+            w_zp_k = fresh_buffer(
+                _pair_swiglu_last_dim(w_zp_k, SWIGLU_PAIR_HALF_BN)
+            )
         layer._fq4_orig_n = orig_n
+        layer._fq4_fused_swiglu = can_fuse_swiglu
         replace_parameter(
             layer, "weight_packed", Parameter(w_pack_i8, requires_grad=False)
         )
@@ -338,6 +425,16 @@ class VllmFractionalQ4LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if getattr(layer, "_fq4_fused_swiglu", False):
+            out = fractional_q4_linear_swiglu(
+                x,
+                layer.weight_packed,
+                layer.weight_scale,
+                layer.weight_offset,
+            )
+            if bias is not None:
+                out = out + bias
+            return out
         out = fractional_q4_linear(
             x,
             layer.weight_packed,
@@ -751,10 +848,17 @@ class VllmFractionalQ4Config(VllmQuantConfig, QuantizationConfig):
             quantize_act = (
                 drafter_w4a8 if is_drafter_layer else (not target_w4a16)
             )
+            fuse_swiglu = (
+                quantize_act
+                and (not is_drafter_layer)
+                and prefix.endswith(".gate_up_proj")
+                and os.environ.get("VLLM_TPU_FQ4_FUSED_SWIGLU", "1") == "1"
+            )
             return VllmFractionalQ4LinearMethod(
                 self,
                 self.get_linear_config(layer),
                 quantize_activation=quantize_act,
+                fuse_swiglu=fuse_swiglu,
             )
 
         return None

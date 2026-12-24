@@ -316,46 +316,7 @@ def _ragged_paged_attention_kernel(*args, **kwargs):
 
 def _ragged_paged_attention_kernel_loop(
     seq_idx,
-    # Prefetch
-    kv_lens_ref,  # [max_num_seqs]
-    page_indices_ref,  # [max_num_seqs * pages_per_seq]
-    cu_q_lens_ref,  # [max_num_seqs + 1]
-    # TODO: merge these into one so we can save SMEM.
-    distribution_ref,  # [3] (decode_end, prefill_end, mixed_end)
-    sem_ids_ref,  # [3] (bq_sem_idx, bkv_sem_idx, bo_sem_idx)
-    # [4] (bo_sem_0_seq_idx, bo_sem_1_seq_idx, bo_sem_0_bo_idx, bo_sem_1_bo_idx)
-    bo_ids_ref,
-    # [6] (bkv_sem_0_seq_idx, bkv_sem_1_seq_idx, bkv_sem_0_offset, bkv_sem_1_offset,
-    #     bkv_sem_0_sz, bkv_sem_1_sz)
-    bkv_update_ids_ref,
-    # Input
-    # [actual_num_kv_heads, max_num_tokens, num_q_heads_per_kv_head // q_packing,
-    #     q_packing, head_dim]
-    q_hbm_ref,
-    kv_hbm_ref,  # [max_num_tokens, num_kv_heads_x2 // kv_packing, kv_packing, head_dim]
-    # [total_num_pages, page_size, num_kv_heads_x2 // kv_packing, kv_packing, head_dim]
-    kv_cache_hbm_ref,
-    # Output
-    # [actual_num_kv_heads, max_num_tokens, num_q_heads_per_kv_head // q_packing,
-    #     q_packing, head_dim]
-    o_hbm_ref,
-    # [total_num_pages, page_size, num_kv_heads_x2 // kv_packing, kv_packing, head_dim]
-    updated_kv_cache_hbm_ref,
-    # Scratch
-    ## Add one extra to handle bank conflicts for strided load if needed.
-    # [2, bkv_sz, num_kv_heads_x2 // kv_packing (+ 1), kv_packing, head_dim]
-    bkv_x2_ref,
-    # [2, actual_num_kv_heads, bq_sz, num_q_heads_per_kv_head // q_packing, q_packing,
-    #     head_dim]
-    bq_x2_ref,
-    # [2, actual_num_kv_heads, bq_sz, num_q_heads_per_kv_head // q_packing, q_packing,
-    #     head_dim]
-    bo_x2_ref,
-    sems,  # [4, 2]
-    l_ref,  # [actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128],
-    m_ref,  # [actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128],
-    acc_ref,  # [actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, head_dim],
-    *,
+    *args,
     use_causal_mask: bool = True,
     skip_kv_mask: bool = False,
     skip_kv_update: bool = False,
@@ -374,7 +335,56 @@ def _ragged_paged_attention_kernel_loop(
     bkv_csz,  # bkv compute size
     case: RpaCase = RpaCase.MIXED,
     debug_mode: bool = False,
+    tree_size: int = 0,
 ):
+    if tree_size > 0:
+        (
+            kv_lens_ref,
+            page_indices_ref,
+            cu_q_lens_ref,
+            distribution_ref,
+            sem_ids_ref,
+            bo_ids_ref,
+            bkv_update_ids_ref,
+            tree_ancestor_bits_ref,  # u32[max_num_seqs * tree_size]
+            tree_depths_ref,  # i32[max_num_seqs * tree_size]
+            q_hbm_ref,
+            kv_hbm_ref,
+            kv_cache_hbm_ref,
+            o_hbm_ref,
+            updated_kv_cache_hbm_ref,
+            bkv_x2_ref,
+            bq_x2_ref,
+            bo_x2_ref,
+            sems,
+            l_ref,
+            m_ref,
+            acc_ref,
+        ) = args
+    else:
+        tree_ancestor_bits_ref = None
+        tree_depths_ref = None
+        (
+            kv_lens_ref,
+            page_indices_ref,
+            cu_q_lens_ref,
+            distribution_ref,
+            sem_ids_ref,
+            bo_ids_ref,
+            bkv_update_ids_ref,
+            q_hbm_ref,
+            kv_hbm_ref,
+            kv_cache_hbm_ref,
+            o_hbm_ref,
+            updated_kv_cache_hbm_ref,
+            bkv_x2_ref,
+            bq_x2_ref,
+            bo_x2_ref,
+            sems,
+            l_ref,
+            m_ref,
+            acc_ref,
+        ) = args
     assert q_hbm_ref.shape == o_hbm_ref.shape
     assert q_hbm_ref.shape[-1] == kv_cache_hbm_ref.shape[-1]
 
@@ -525,16 +535,60 @@ def _ragged_paged_attention_kernel_loop(
         v_span = processed_kv_len_int + lax.broadcasted_iota(int_ty, v.shape, 0)
 
         mask = None
-        if use_causal_mask:
-            assert not skip_kv_mask
-            mask = mask_and(mask, q_span >= k_span)
+        if tree_size > 0 and tree_ancestor_bits_ref is not None and tree_depths_ref is not None:
+            # Single-pass Tree-DFlash2 ancestor-bitmask attention:
+            # Prefix tokens (k_span < kv_q_gap) are visible to all tree nodes;
+            # local tree tokens (kv_q_gap <= k_span < kv_len) are visible iff
+            # bit `k_local` is set in `tree_ancestor_bits_ref[seq_idx, q_local]`.
+            kv_q_gap_i32 = kv_q_gap.astype(jnp.int32)
+            q_local_base = (processed_q_len - kv_q_gap).astype(jnp.int32)
+            seq_tree_base = seq_idx * tree_size
+            tree_bits_rows = []
+            tree_depth_rows = []
+            for qi in range(actual_bq_csz):
+                q_slot = jnp.minimum(q_local_base + qi, tree_size - 1)
+                b_val = tree_ancestor_bits_ref[seq_tree_base + q_slot].astype(jnp.uint32)
+                d_val = tree_depths_ref[seq_tree_base + q_slot].astype(jnp.int32)
+                tree_bits_rows.append(
+                    jnp.full((num_q_heads_per_kv_head, 1), b_val, dtype=jnp.uint32)
+                )
+                tree_depth_rows.append(
+                    jnp.full((num_q_heads_per_kv_head, 1), d_val, dtype=jnp.int32)
+                )
+            bits_2d = (
+                jnp.concatenate(tree_bits_rows, axis=0)
+                if actual_bq_csz > 1
+                else tree_bits_rows[0]
+            )
+            depth_2d = (
+                jnp.concatenate(tree_depth_rows, axis=0)
+                if actual_bq_csz > 1
+                else tree_depth_rows[0]
+            )
+            k_span_i32 = processed_kv_len.astype(jnp.int32) + lax.broadcasted_iota(
+                jnp.int32, s.shape, 1
+            )
+            is_prefix_k = k_span_i32 < kv_q_gap_i32
+            k_local_shift = jnp.clip(k_span_i32 - kv_q_gap_i32, 0, 31).astype(jnp.uint32)
+            tree_vis = ((bits_2d >> k_local_shift) & jnp.uint32(1)) != 0
+            mask = mask_and(mask, jnp.logical_or(is_prefix_k, tree_vis))
+            if not skip_kv_mask:
+                mask = mask_and(mask, k_span_i32 < effective_kv_len.astype(jnp.int32))
+                v = jnp.where(v_span < effective_kv_len_int, v, 0.0)
+            if sliding_window is not None:
+                q_real_pos = kv_q_gap_i32 + depth_2d
+                mask = mask_and(mask, q_real_pos < k_span_i32 + sliding_window)
+        else:
+            if use_causal_mask:
+                assert not skip_kv_mask
+                mask = mask_and(mask, q_span >= k_span)
 
-        if not skip_kv_mask:
-            mask = mask_and(mask, k_span < effective_kv_len_int)
-            v = jnp.where(v_span < effective_kv_len_int, v, 0.0)
+            if not skip_kv_mask:
+                mask = mask_and(mask, k_span < effective_kv_len_int)
+                v = jnp.where(v_span < effective_kv_len_int, v, 0.0)
 
-        if sliding_window is not None:
-            mask = mask_and(mask, q_span < k_span + sliding_window)
+            if sliding_window is not None:
+                mask = mask_and(mask, q_span < k_span + sliding_window)
 
         if mask is not None:
             s = jnp.where(mask, s, cast(float, mask_value))
@@ -989,10 +1043,12 @@ def _ragged_paged_attention_kernel_loop(
                 start_bkv_idx = cur_seq_start_bkv_idx
             elif sliding_window is not None:
                 # Recalculate the start_bkv_idx based on the processed_q_len.
+                # In tree mode, every tree node has depth >= 0 (pos >= kv_q_gap).
+                sw_q_pos = kv_q_gap if tree_size > 0 else processed_q_len
                 start_bkv_idx = (
-                    jnp.maximum(processed_q_len - sliding_window, 0) // bkv_sz
+                    jnp.maximum(sw_q_pos - sliding_window, 0) // bkv_sz
                 )
-            if use_causal_mask and not kv_update_only:
+            if use_causal_mask and not kv_update_only and tree_size == 0:
                 effective_kv_len = jnp.minimum(kv_len, processed_q_len + actual_bq_sz)
             else:
                 effective_kv_len = kv_len
@@ -1737,6 +1793,11 @@ def ragged_paged_attention(
     debug_mode: bool = False,
     disable_bounds_checks: bool = True,
     disable_semaphore_checks: bool = True,
+    # Optional single-pass Tree-DFlash2 ancestor bitmask & depths:
+    #   tree_ancestor_bits: uint32[max_num_seqs * tree_size] (1 bit per tree col)
+    #   tree_depths:        int32[max_num_seqs * tree_size]  (node depth >= 0)
+    tree_ancestor_bits: jax.Array | None = None,
+    tree_depths: jax.Array | None = None,
 ):
     """Ragged paged attention that supports mixed prefill and decode.
 
@@ -1916,16 +1977,40 @@ def ragged_paged_attention(
             acc_scratch,
         ]
 
-        scalar_prefetches = (
-            kv_lens,
-            # TODO: can we use ragged page_indices to save some smem?
-            page_indices,
-            cu_q_lens,
-            distribution,
-            init_sem_ids,
-            init_bo_ids,
-            init_bkv_update_ids,
+        use_tree_here = (
+            tree_ancestor_bits is not None
+            and tree_depths is not None
+            and case == RpaCase.MIXED
         )
+        tree_sz = (
+            int(tree_ancestor_bits.shape[0]) // max_num_seqs
+            if use_tree_here
+            else 0
+        )
+        if use_tree_here:
+            scalar_prefetches = (
+                kv_lens,
+                # TODO: can we use ragged page_indices to save some smem?
+                page_indices,
+                cu_q_lens,
+                distribution,
+                init_sem_ids,
+                init_bo_ids,
+                init_bkv_update_ids,
+                tree_ancestor_bits.astype(jnp.uint32),
+                tree_depths.astype(jnp.int32),
+            )
+        else:
+            scalar_prefetches = (
+                kv_lens,
+                # TODO: can we use ragged page_indices to save some smem?
+                page_indices,
+                cu_q_lens,
+                distribution,
+                init_sem_ids,
+                init_bo_ids,
+                init_bkv_update_ids,
+            )
 
         scope_name = (
             f"RPA{case.symbol}-p_{page_size}-bq_{bq_sz}_{bq_csz}-bkv_{bkv_sz}_{bkv_csz}"
@@ -1934,6 +2019,9 @@ def ragged_paged_attention(
             scope_name += f"-sw_{sliding_window}"
         if kv_update_only:
             scope_name += "-kv_update_only"
+        if use_tree_here:
+            scope_name += f"-tree_{tree_sz}"
+        n_sp = len(scalar_prefetches)
         kernel = pl.pallas_call(
             functools.partial(
                 _ragged_paged_attention_kernel,
@@ -1955,9 +2043,10 @@ def ragged_paged_attention(
                 bkv_csz=bkv_csz,
                 case=case,
                 debug_mode=debug_mode,
+                tree_size=tree_sz,
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=len(scalar_prefetches),
+                num_scalar_prefetch=n_sp,
                 in_specs=in_specs,
                 out_specs=out_specs,
                 grid=(1,),
@@ -1984,7 +2073,7 @@ def ragged_paged_attention(
                 jax.ShapeDtypeStruct(shape=q.shape, dtype=q.dtype),
                 jax.ShapeDtypeStruct(shape=kv_cache.shape, dtype=kv_cache.dtype),
             ],
-            input_output_aliases={7: 0, 9: 1},
+            input_output_aliases={n_sp: 0, n_sp + 2: 1},
             name=scope_name,
         )
 
