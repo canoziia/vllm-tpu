@@ -112,7 +112,8 @@ def _pallas_rpa_kernel_dcp(
     """
     import jax.numpy as jnp
 
-    cp_rank_arr = jnp.array([cp_rank_val], dtype=jnp.int32)
+    use_cp = cp_group_size is not None and cp_group_size > 1
+    cp_rank_arr = jnp.array([cp_rank_val], dtype=jnp.int32) if use_cp else None
     output, new_kv_cache, lse = _batched_rpa_wrapper.ragged_paged_attention(
         queries=query,
         keys=key,
@@ -128,9 +129,12 @@ def _pallas_rpa_kernel_dcp(
         q_scale=q_scale,
         k_scale=k_scale,
         v_scale=v_scale,
-        cp_group_size=cp_group_size,
+        cp_group_size=cp_group_size if use_cp else None,
         cp_rank=cp_rank_arr,
         attention_scope=attention_scope,
+        skip_kv_update=(
+            attention_scope == _batched_rpa_configs.AttentionScope.CACHE_ONLY
+        ),
         decode_query_size=decode_query_size,
         return_lse=True,
         kv_layout=kv_layout,

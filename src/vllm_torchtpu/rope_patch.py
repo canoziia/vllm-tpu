@@ -31,10 +31,9 @@ from typing import Any
 
 import torch
 import torch.nn as nn
-from vllm.model_executor.layers.rotary_embedding import (
-    MRotaryEmbeddingInterleaved,
-    RotaryEmbedding,
-)
+from vllm.model_executor.layers import rotary_embedding as _upstream_rope
+from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
+MRotaryEmbeddingInterleaved = getattr(_upstream_rope, "MRotaryEmbeddingInterleaved", None)
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbeddingBase
 
 from vllm_torchtpu import rope_in_graph
@@ -171,7 +170,7 @@ def patch_in_graph_rotary_embedding(
             rope_in_graph.in_graph_spec_get_cos_sin, rope
         )
         if (
-            isinstance(rope, MRotaryEmbeddingInterleaved)
+            (MRotaryEmbeddingInterleaved is not None and isinstance(rope, MRotaryEmbeddingInterleaved))
             or getattr(rope, "mrope_dim", None) is not None
         ):
             rope.forward = bound

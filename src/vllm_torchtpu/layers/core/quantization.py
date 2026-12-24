@@ -87,11 +87,15 @@ def static_per_tensor_quantize_tensor(
         raise ValueError("Quantization scale must be non-zero.")
     if is_floating_dtype(quant_dtype):
         dtype_info = torch.finfo(quant_dtype)
+        quantized = torch.clamp(
+            tensor.to(torch.float32) / scale, dtype_info.min, dtype_info.max
+        )
     else:
         dtype_info = torch.iinfo(quant_dtype)
-    quantized = torch.clamp(
-        tensor.to(torch.float32) / scale, dtype_info.min, dtype_info.max
-    )
+        qmax = int(dtype_info.max)
+        quantized = torch.clamp(
+            torch.round(tensor.to(torch.float32) / scale), -qmax, qmax
+        )
     return quantized.to(quant_dtype)
 
 

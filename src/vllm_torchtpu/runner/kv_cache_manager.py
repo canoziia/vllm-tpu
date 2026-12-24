@@ -653,6 +653,15 @@ class KVCacheManager:
                         )
                         dcp_replicated_layers.add(layer_name)
                         continue
+                    from vllm_torchtpu.dtype_utils import resolve_layer_kv_cache_dtype
+
+                    layer_dtype = resolve_layer_kv_cache_dtype(
+                        self.runner.cache_config.cache_dtype,
+                        attn_module.sliding_window,
+                        self.runner.kv_cache_dtype,
+                        getattr(attn_module, "kv_cache_torch_dtype", None),
+                        getattr(self.runner.cache_config, "sliding_window_cache_dtype", None),
+                    )
                     page_size_padded: int | None
                     if subpage_packing:
                         # vLLM unifies the pages by rescaling `block_size`.
@@ -666,14 +675,14 @@ class KVCacheManager:
                             attn_block_size,
                             attn_module.num_kv_heads,
                             attn_module.head_size,
-                            self.runner.kv_cache_dtype,
+                            layer_dtype,
                         )
                     if attn_module.sliding_window is not None:
                         kv_cache_spec[layer_name] = make_sliding_window_entry(
                             block_size=attn_block_size,
                             num_kv_heads=attn_module.num_kv_heads,
                             head_size=attn_module.head_size,
-                            dtype=self.runner.kv_cache_dtype,
+                            dtype=layer_dtype,
                             page_size_padded=page_size_padded,
                             sliding_window=attn_module.sliding_window,
                         )
@@ -682,7 +691,7 @@ class KVCacheManager:
                             block_size=attn_block_size,
                             num_kv_heads=attn_module.num_kv_heads,
                             head_size=attn_module.head_size,
-                            dtype=self.runner.kv_cache_dtype,
+                            dtype=layer_dtype,
                             page_size_padded=page_size_padded,
                         )
                 elif attn_module.attn_type in (
@@ -1138,15 +1147,24 @@ class KVCacheManager:
             "type[_TpuKVCacheBackend] | None",
             TpuPlatform._find_dense_attention_backend(self.runner.vllm_config),
         )
+        from vllm_torchtpu.dtype_utils import resolve_layer_kv_cache_dtype
+
         for m in layers.values():
             if isinstance(m, Attention):
                 assert backend_cls is not None
+                layer_dtype = resolve_layer_kv_cache_dtype(
+                    self.runner.cache_config.cache_dtype,
+                    m.sliding_window,
+                    self.runner.kv_cache_dtype,
+                    getattr(m, "kv_cache_torch_dtype", None),
+                    getattr(self.runner.cache_config, "sliding_window_cache_dtype", None),
+                )
                 pages.append(
                     backend_cls.get_kv_cache_page_size_bytes(
                         block_size,
                         m.num_kv_heads,
                         m.head_size,
-                        self.runner.kv_cache_dtype,
+                        layer_dtype,
                     )
                 )
             elif isinstance(m, MLAAttention):

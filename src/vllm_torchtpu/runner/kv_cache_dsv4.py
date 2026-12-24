@@ -27,8 +27,8 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheSpec,
     MLAAttentionSpec,
-    SlidingWindowMLASpec,
 )
+from vllm_torchtpu.core.kv_cache_compat import SlidingWindowMLASpec
 
 from vllm_torchtpu.kernels.deepseek_v4 import csa_cache_layout
 from vllm_torchtpu.kernels.deepseek_v4.compress_and_store import (

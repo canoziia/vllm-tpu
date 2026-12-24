@@ -287,8 +287,15 @@ def maybe_share_embeddings(
     target_lm_model = getattr(target_lm, "model", None)
     target_embed = getattr(target_lm_model, "embed_tokens", None)
     if target_embed is None:
+        # Models like MuseGlimmerForConditionalGeneration return the inner
+        # transformer directly from get_language_model(), placing embed_tokens
+        # on target_lm itself.
+        target_embed = getattr(target_lm, "embed_tokens", None)
+    if target_embed is None:
         # gpt-oss names its input embedding `model.embedding`.
-        target_embed = getattr(target_lm_model, "embedding", None)
+        target_embed = getattr(target_lm_model, "embedding", None) or getattr(
+            target_lm, "embedding", None
+        )
 
     if isinstance(target_embed, PPMissingLayer):
         # DeepseekV2-style targets build embed_tokens only on the first PP stage, so
@@ -430,6 +437,8 @@ def maybe_share_lm_head(
         else target_model
     )
     target_lm_head = getattr(target_lm, "lm_head", None)
+    if target_lm_head is None:
+        target_lm_head = getattr(target_model, "lm_head", None)
 
     if target_lm_head is None:
         raise RuntimeError("Draft expects the target model to have an lm_head.")

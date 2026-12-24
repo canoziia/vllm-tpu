@@ -71,7 +71,7 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import (
     update_tpu_block_size_and_slot_config,
 )
 from vllm_torchtpu.spec_decode.dflash2_architectures import (
-    CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
+    UNSUPPORTED_DFLASH2_ARCHITECTURES,
 )
 from vllm_torchtpu.worker import cpu_pinning
 
@@ -255,7 +255,7 @@ _UNSUPPORTED_DRAFT_ARCHITECTURES: dict[str, tuple[str, str | None]] = {
     "Qwen3XPressModel": ("xpress speculative decoding", "dflash"),
     "DFlashQwen3XPressModel": ("xpress speculative decoding", "dflash"),
     **dict.fromkeys(
-        CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
+        UNSUPPORTED_DFLASH2_ARCHITECTURES,
         ("DFlash candidate-head drafts", "dflash"),
     ),
     "ParseAuxMTPModel": ("Parse 3.5 MTP", None),

@@ -266,11 +266,16 @@ def _unpinned_attention_spec(
     attention_backend: type[PallasAttentionBackend],
     block_size: int,
 ) -> KVCacheLayerEntry:
-    layer_dtype = (
-        module.kv_cache_torch_dtype
-        if getattr(module, "kv_cache_torch_dtype", None) is not None
-        and module.kv_cache_torch_dtype != torch.uint8
-        else kv_cache_dtype
+    from vllm.config import get_current_vllm_config
+    from vllm_torchtpu.dtype_utils import resolve_layer_kv_cache_dtype
+
+    vllm_cfg = get_current_vllm_config()
+    layer_dtype = resolve_layer_kv_cache_dtype(
+        vllm_cfg.cache_config.cache_dtype,
+        module.sliding_window,
+        kv_cache_dtype,
+        getattr(module, "kv_cache_torch_dtype", None),
+        getattr(vllm_cfg.cache_config, "sliding_window_cache_dtype", None),
     )
     if module.sliding_window is not None:
         entry = make_sliding_window_entry(

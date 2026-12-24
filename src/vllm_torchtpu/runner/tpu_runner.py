@@ -595,7 +595,7 @@ def _spec_warmup_num_output_tokens(requests: Any, req_ids: list[str]) -> list[in
     return [len(requests[req_id].output_token_ids) for req_id in req_ids]
 
 
-def _spec_warmup_block_ids(group_nblks: list[int], first: int) -> tuple[list[int], ...]:
+def _spec_warmup_block_ids(group_nblks: list[int], first: int):
     """Disjoint block ids for one synthetic warmup request, one range per
     kv-cache group, laid out back to back from ``first``.
 
@@ -604,9 +604,11 @@ def _spec_warmup_block_ids(group_nblks: list[int], first: int) -> tuple[list[int
     one pool page for every group, so a shared id makes the warmup request's
     groups (e.g. attention KV and GDN state) overwrite each other's pages.
     """
+    from array import array
+
     ids, lo = [], first
     for g_nblk in group_nblks:
-        ids.append(list(range(lo, lo + g_nblk)))
+        ids.append(array("i", range(lo, lo + g_nblk)))
         lo += g_nblk
     return tuple(ids)
 
@@ -3644,10 +3646,17 @@ class TPUModelRunner(GPUModelRunner):
             compute_num_rejected,
         )
 
-        assert drafts is not None, (
-            "async spec substitution requires the eagle3 drafts proposed "
-            "earlier in sample_tokens"
-        )
+        if drafts is None:
+            # All requests switched to spec_k=0 (skip_drafts=True) right after a
+            # speculative verify step; emit zero-filled dummy drafts so
+            # spec_num_rejected is still computed for the verified tokens.
+            k_spec = self.speculative_config.num_speculative_tokens
+            total_rows = sum(nt.shape[0] for nt in next_tokens_per_chunk)
+            drafts = torch.zeros(
+                (total_rows, k_spec),
+                dtype=next_tokens_per_chunk[0].dtype,
+                device=next_tokens_per_chunk[0].device,
+            )
         drafts_per_chunk = self._drafts_per_chunk(drafts, state.num_reqs_list)
         # Bucketed drafters keep the sampler's padded rows (an exact-count slice
         # would compile a program per request count); others keep exact rows.
@@ -5210,10 +5219,11 @@ class TPUModelRunner(GPUModelRunner):
 
             active_tree_state: tuple[Any, torch.Tensor, torch.Tensor] | None = None
             positions_for_forward = self.position_ids
+            tree_md_items: list[Any] = []
             if (
                 isinstance(self.drafter, DFlash2Proposer)
                 and spec_decode_metadata is not None
-                and input_ids is not None
+                and draft_input_ids_src is not None
                 and not self.uses_mrope
             ):
                 chunk_req_ids = cast(
@@ -5227,7 +5237,7 @@ class TPUModelRunner(GPUModelRunner):
                     for i in range(num_reqs)
                 ]
                 active_tree = self.drafter.pop_active_tree_for_chunk(
-                    chunk_req_ids, chunk_qlens, input_ids
+                    chunk_req_ids, chunk_qlens, draft_input_ids_src
                 )
                 if active_tree is not None:
                     tree_size = int(active_tree.depth.shape[1])
@@ -5258,6 +5268,7 @@ class TPUModelRunner(GPUModelRunner):
                         )
                         md_item.tree_ancestor_mask = active_tree.ancestor_mask
                         md_item.tree_prefix_lens = p_lens
+                        tree_md_items.append(md_item)
                         if first_prefix_lens is None:
                             first_prefix_lens = p_lens
                             first_block_tables = cast(torch.Tensor, md_item.block_tables)
@@ -5269,44 +5280,59 @@ class TPUModelRunner(GPUModelRunner):
                         )
             active_tree_states.append(active_tree_state)
 
-            with (
-                TraceAnnotation(
-                    name=trace_name,
-                    num_reqs=num_reqs,
-                    **trace_kwargs,
-                ),
-                set_forward_context(
-                    attn_metadata,
-                    self.vllm_config,
-                    num_tokens=num_tokens_padded,
-                    num_tokens_across_dp=self._dp_num_tokens_across_dp(
-                        num_tokens_padded
+            try:
+                with (
+                    TraceAnnotation(
+                        name=trace_name,
+                        num_reqs=num_reqs,
+                        **trace_kwargs,
                     ),
-                ),
-                set_vllm_model_wrapper_context(
-                    mesh=self.mesh,
-                    vllm_config=self.vllm_config,
-                    kv_cache_bundle=self._kv_cache_bundle,
-                ),
-                self._stage_timing.stage("main_forward"),
-            ):
-                if model_kwargs is None:
-                    hidden_states, aux_hidden_states = self.forward_model(
-                        input_ids=input_ids,
-                        positions=positions_for_forward,
-                        inputs_embeds=inputs_embeds,
-                        intermediate_tensors=intermediate_tensors,
-                    )
-                else:
-                    # forward_model keeps its signature, so its overrides
-                    # (e.g. the omni runner) are unchanged.
-                    hidden_states, aux_hidden_states = self._forward_model_with_kwargs(
-                        input_ids,
-                        positions_for_forward,
-                        inputs_embeds,
-                        intermediate_tensors,
-                        model_kwargs,
-                    )
+                    set_forward_context(
+                        attn_metadata,
+                        self.vllm_config,
+                        num_tokens=num_tokens_padded,
+                        num_tokens_across_dp=self._dp_num_tokens_across_dp(
+                            num_tokens_padded
+                        ),
+                    ),
+                    set_vllm_model_wrapper_context(
+                        mesh=self.mesh,
+                        vllm_config=self.vllm_config,
+                        kv_cache_bundle=self._kv_cache_bundle,
+                    ),
+                    self._stage_timing.stage("main_forward"),
+                ):
+                    if model_kwargs is None:
+                        if active_tree_state is not None:
+                            hidden_states, aux_hidden_states = (
+                                self._forward_model_tree_compiled(
+                                    input_ids=input_ids,
+                                    positions=positions_for_forward,
+                                    inputs_embeds=inputs_embeds,
+                                    intermediate_tensors=intermediate_tensors,
+                                )
+                            )
+                        else:
+                            hidden_states, aux_hidden_states = self.forward_model(
+                                input_ids=input_ids,
+                                positions=positions_for_forward,
+                                inputs_embeds=inputs_embeds,
+                                intermediate_tensors=intermediate_tensors,
+                            )
+                    else:
+                        # forward_model keeps its signature, so its overrides
+                        # (e.g. the omni runner) are unchanged.
+                        hidden_states, aux_hidden_states = self._forward_model_with_kwargs(
+                            input_ids,
+                            positions_for_forward,
+                            inputs_embeds,
+                            intermediate_tensors,
+                            model_kwargs,
+                        )
+            finally:
+                for md_item in tree_md_items:
+                    md_item.tree_ancestor_mask = None
+                    md_item.tree_prefix_lens = None
             if self._routed_experts is not None:
                 self._routed_experts.take_forward(
                     num_tokens_padded, int(self.query_start_loc_np[num_reqs])
@@ -6394,15 +6420,34 @@ class TPUModelRunner(GPUModelRunner):
             accepted_tokens, _, accepted_path_idx = verify_dflash2_tree_greedy_tensors(
                 active_tree, all_argmax, invalid_token_id=INVALID_TOKEN_ID
             )
-            # Compact winning root-to-leaf KV entries across all target layers.
-            for kv_cache in self.kv_caches:
-                if kv_cache is not None and kv_cache.ndim == 5:
-                    compact_tree_kv_cache_5d(
-                        kv_cache,
-                        tree_block_tables,
-                        tree_prefix_lens,
-                        accepted_path_idx,
-                    )
+            # Compact winning root-to-leaf KV entries across all TARGET layers
+            # in a single compiled XLA graph (skipping DFlash2 drafter KV layers).
+            target_kv_caches = getattr(self, "_cached_target_kv_caches", None)
+            if target_kv_caches is None:
+                draft_kv_ids: set[int] = set()
+                draft_model = getattr(self.drafter, "draft_model", None)
+                if draft_model is not None:
+                    for mod in draft_model.modules():
+                        layer_kv = getattr(mod, "kv_cache", None)
+                        if isinstance(layer_kv, list):
+                            for c in layer_kv:
+                                if c is not None:
+                                    draft_kv_ids.add(id(c))
+                target_kv_caches = [
+                    kv_cache
+                    for kv_cache in self.kv_caches
+                    if kv_cache is not None
+                    and kv_cache.ndim == 5
+                    and id(kv_cache) not in draft_kv_ids
+                ]
+                self._cached_target_kv_caches = target_kv_caches
+            if target_kv_caches:
+                self._compact_tree_kv_caches_compiled(
+                    target_kv_caches,
+                    tree_block_tables,
+                    tree_prefix_lens,
+                    accepted_path_idx,
+                )
             # Compact captured target aux hidden states for the drafter's
             # context-KV update so the drafter also sees only the winning path.
             if draft_chunk is not None and draft_chunk.aux_hidden_states:
@@ -6994,7 +7039,11 @@ class TPUModelRunner(GPUModelRunner):
                 ) = self._assemble_async_spec_substitution(
                     eagle3_drafts, next_tokens_per_chunk, state
                 )
-            elif self._is_async_drafter and next_tokens_tpu_chunks:
+            elif (
+                self._is_async_drafter
+                and eagle3_drafts is not None
+                and next_tokens_tpu_chunks
+            ):
                 # Prefill / pure-non-spec eagle3 bootstrap: the non-spec sampling
                 # branch parked a stride-1 source (sampled token only). Rebuild
                 # it as a stride-(1+K) [bonus, draft_1..K] source carrying real
@@ -7075,7 +7124,8 @@ class TPUModelRunner(GPUModelRunner):
             )
             # Read by SrptPrefillScheduler.update_from_output.
             # pyrefly: ignore[missing-attribute]
-            model_runner_output.other_rank_decoding = self._dp_step_other_decode
+            if hasattr(model_runner_output, "other_rank_decoding"):
+                model_runner_output.other_rank_decoding = self._dp_step_other_decode
 
             async_output = AsyncTPUModelRunnerOutput(
                 model_runner_output=model_runner_output,
@@ -9534,7 +9584,7 @@ class TPUModelRunner(GPUModelRunner):
                 mm_features=[],
                 sampling_params=SamplingParams(temperature=0.0),
                 pooling_params=None,
-                block_ids=tuple(block_ids_per_group),
+                packed_block_ids=tuple(block_ids_per_group),
                 num_computed_tokens=0,
                 lora_request=None,
                 prefill_token_ids=[0] * P,
@@ -9912,6 +9962,12 @@ class TPUModelRunner(GPUModelRunner):
             # (`_spec_warmup_bucket_grid`), each with a short decode run and a
             # mixed verify+prefill step, covers every count serving visits.
             # Other drafters keep the full count sweep below.
+            if isinstance(self.drafter, DFlash2Proposer):
+                logger.info(
+                    "spec-decode warmup: skipping synthetic multi-req batch warmup "
+                    "for DFlash2Proposer (draft & verify buckets already precompiled)."
+                )
+                return
             if self.scheduler_config.max_num_seqs > 1 and getattr(
                 getattr(self, "drafter", None), "bucketed_drafts", False
             ):
@@ -10261,7 +10317,7 @@ class TPUModelRunner(GPUModelRunner):
                         mm_features=[],
                         sampling_params=sp,
                         pooling_params=None,
-                        block_ids=_spec_warmup_block_ids(group_nblks, lo),
+                        packed_block_ids=_spec_warmup_block_ids(group_nblks, lo),
                         num_computed_tokens=0,
                         lora_request=None,
                         prefill_token_ids=[0] * P,
@@ -10338,7 +10394,7 @@ class TPUModelRunner(GPUModelRunner):
                                 mm_features=[],
                                 sampling_params=sp,
                                 pooling_params=None,
-                                block_ids=_spec_warmup_block_ids(mix_nblks, lo),
+                                packed_block_ids=_spec_warmup_block_ids(mix_nblks, lo),
                                 num_computed_tokens=0,
                                 lora_request=None,
                                 prefill_token_ids=[0] * Pk,
@@ -10843,6 +10899,33 @@ class TPUModelRunner(GPUModelRunner):
         return TPUModelRunner._forward_model_with_kwargs(
             self, input_ids, positions, inputs_embeds, intermediate_tensors, None
         )
+
+    @tpu_compile
+    def _forward_model_tree_compiled(
+        self,
+        input_ids,
+        positions,
+        inputs_embeds=None,
+        intermediate_tensors=None,
+    ):
+        return TPUModelRunner._forward_model_with_kwargs(
+            self, input_ids, positions, inputs_embeds, intermediate_tensors, None
+        )
+
+    @tpu_compile
+    def _compact_tree_kv_caches_compiled(
+        self,
+        target_kv_caches: list[torch.Tensor],
+        block_tables: torch.Tensor,
+        prefix_lens: torch.Tensor,
+        accepted_path_idx: torch.Tensor,
+    ) -> None:
+        from vllm_torchtpu.spec_decode.tree_dflash2 import compact_tree_kv_cache_5d
+
+        for kv_cache in target_kv_caches:
+            compact_tree_kv_cache_5d(
+                kv_cache, block_tables, prefix_lens, accepted_path_idx
+            )
 
     def _forward_model_with_kwargs(
         self,

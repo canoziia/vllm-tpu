@@ -404,13 +404,15 @@ def _build_registry(mrope_cls: type) -> Mapping[type, RopeClassEntry]:
     # `TIER1_MROPE_CLASSES`.
     for alias in mrope_aliases(mrope_cls):
         entries[alias] = mrope_entry
+    _mrope_interleaved = getattr(upstream, "MRotaryEmbeddingInterleaved", None)
+    if _mrope_interleaved is not None:
+        entries[_mrope_interleaved] = RopeClassEntry(
+            build_spec=functools.partial(_mrope_spec, match_query_dtype=False),
+            tier1="mrope",
+            dim_modalities=_mrope_dim_modalities,
+        )
     entries.update(
         {
-            upstream.MRotaryEmbeddingInterleaved: RopeClassEntry(
-                build_spec=functools.partial(_mrope_spec, match_query_dtype=False),
-                tier1="mrope",
-                dim_modalities=_mrope_dim_modalities,
-            ),
             Ernie4_5_VLRotaryEmbedding: RopeClassEntry(
                 build_spec=functools.partial(
                     _mrope_spec, match_query_dtype=False, sectionless_ok=True
@@ -425,9 +427,11 @@ def _build_registry(mrope_cls: type) -> Mapping[type, RopeClassEntry]:
             ),
             upstream.FourierRotaryEmbedding: RopeClassEntry(),
             upstream.Llama4VisionRotaryEmbedding: RopeClassEntry(),
-            upstream.DualChunkRotaryEmbedding: RopeClassEntry(),
         }
     )
+    _dual_chunk = getattr(upstream, "DualChunkRotaryEmbedding", None)
+    if _dual_chunk is not None:
+        entries[_dual_chunk] = RopeClassEntry()
     return types.MappingProxyType(entries)
 
 

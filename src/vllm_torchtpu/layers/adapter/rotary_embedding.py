@@ -64,9 +64,9 @@ from vllm.model_executor.custom_op import CustomOp, op_registry_oot
 from vllm.model_executor.layers import rotary_embedding as upstream_rope
 from vllm.model_executor.layers.rotary_embedding import (
     MRotaryEmbedding,
-    MRotaryEmbeddingInterleaved,
     RotaryEmbedding,
 )
+MRotaryEmbeddingInterleaved = getattr(upstream_rope, "MRotaryEmbeddingInterleaved", None)
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.model_executor.layers.rotary_embedding.deepseek_scaling_rope import (
     DeepseekV4ScalingRotaryEmbedding,
@@ -355,7 +355,7 @@ def _mrope_table_forward(
     base: type[MRotaryEmbedding],
 ) -> Callable[..., tuple[torch.Tensor, torch.Tensor | None]]:
     """``base``'s table forward as ``(self, positions, query, key, offsets)``."""
-    if base is MRotaryEmbeddingInterleaved:
+    if MRotaryEmbeddingInterleaved is not None and base is MRotaryEmbeddingInterleaved:
         # Overrides `forward` directly, without `offsets`.
         return lambda self, positions, query, key, offsets: base.forward(
             self, positions, query, key
@@ -372,7 +372,7 @@ def _make_tpu_mrope_class(base: type[MRotaryEmbedding]) -> type[MRotaryEmbedding
     table_forward = _mrope_table_forward(base)
     # Upstream `MRotaryEmbeddingInterleaved.forward` accepts `key=None`
     # (cross-layer KV sharing); the other M-RoPE forwards require a key.
-    requires_key = base is not MRotaryEmbeddingInterleaved
+    requires_key = MRotaryEmbeddingInterleaved is None or base is not MRotaryEmbeddingInterleaved
 
     def _mrope_forward(
         self: Any,
@@ -396,7 +396,7 @@ def _make_tpu_mrope_class(base: type[MRotaryEmbedding]) -> type[MRotaryEmbedding
         "forward_oot": _mrope_forward,
         "forward_tpu": _mrope_forward,
     }
-    if base is MRotaryEmbeddingInterleaved:
+    if MRotaryEmbeddingInterleaved is not None and base is MRotaryEmbeddingInterleaved:
         # MRotaryEmbeddingInterleaved overrides `forward` directly, bypassing
         # CustomOp._forward_method.
         attrs["forward"] = _mrope_forward

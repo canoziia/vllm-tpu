@@ -165,12 +165,20 @@ class DFlash2Proposer(DFlashProposer):
         tree_req_ids = {
             req_id
             for req_id, ctrl in spec_control_overrides.items()
-            if bool(ctrl.get("tree_dflash2", self._default_tree_enabled))
+            if bool(
+                self._default_tree_enabled
+                if ctrl.get("tree_dflash2") is None
+                else ctrl.get("tree_dflash2")
+            )
         }
         any_tree = bool(tree_req_ids)
         max_tree_size = max(
             (
-                int(ctrl.get("tree_size", self._default_tree_size))
+                int(
+                    self._default_tree_size
+                    if ctrl.get("tree_size") is None
+                    else ctrl.get("tree_size")
+                )
                 for ctrl in spec_control_overrides.values()
             ),
             default=self._default_tree_size,

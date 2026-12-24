@@ -1235,6 +1235,9 @@ class TPUWorker(WorkerBase):
     def get_kv_cache_spec(self):
         return self.model_runner.get_kv_cache_spec()
 
+    def get_kv_cache_layer_configs(self):
+        return self.get_kv_cache_spec()
+
     def reset_encoder_cache(self) -> None:
         self.model_runner.reset_encoder_cache()
 

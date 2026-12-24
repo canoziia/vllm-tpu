@@ -45,6 +45,9 @@ def flash_attention_qk_softmax(
             q = jnp.clip(q, min=minval, max=maxval)
         q = q.astype(k.dtype)
 
+    if jnp.issubdtype(k.dtype, jnp.integer):
+        k = k.astype(q.dtype)
+
     if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
         s = k.shape[-1]
         qk = lax.dot(
@@ -143,6 +146,9 @@ def flash_attention_pv(
         # We can scale p or v, and because p will be smaller especially for decode
         # workflows, we scale p to save some time.
         p = p.astype(v_sc.dtype) * v_sc
+
+    if jnp.issubdtype(v.dtype, jnp.integer):
+        v = v.astype(jnp.bfloat16)
 
     if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
         h_size = v.shape[-2]

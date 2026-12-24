@@ -1402,6 +1402,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
+    # Muse Glimmer 1.5 W4A8 + INT8 KV + Tree-DFlash2 runtime controls
+    "VLLM_TPU_INT8_KV_K_SCALE": env_float("VLLM_TPU_INT8_KV_K_SCALE", default=0.0625),
+    "VLLM_TPU_INT8_KV_V_SCALE": env_float("VLLM_TPU_INT8_KV_V_SCALE", default=0.0625),
+    "VLLM_TPU_INT8_KV_SCALES_PATH": env_str("VLLM_TPU_INT8_KV_SCALES_PATH", default=""),
+    "VLLM_TPU_TREE_DFLASH2": env_bool("VLLM_TPU_TREE_DFLASH2", default=False),
+    "VLLM_TPU_TREE_SIZE": env_int("VLLM_TPU_TREE_SIZE", default=16),
+    "VLLM_TPU_TREE_DFLASH2_SIZE": env_int("VLLM_TPU_TREE_DFLASH2_SIZE", default=16),
+    "VLLM_KV_CACHE_LAYOUT": env_str("VLLM_KV_CACHE_LAYOUT", default="NHD"),
 }
 
 

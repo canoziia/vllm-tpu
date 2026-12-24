@@ -172,8 +172,8 @@ class GPUModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
 
         self.is_pooling_model = model_config.runner_type == "pooling"
         self.enable_prompt_embeds = model_config.enable_prompt_embeds
-        self.is_multimodal_raw_input_only_model = (
-            model_config.is_multimodal_raw_input_only_model
+        self.is_multimodal_raw_input_only_model = getattr(
+            model_config, "is_multimodal_raw_input_only_model", False
         )
         # These will be overridden in load_model()
         self.is_multimodal_pruning_enabled = False

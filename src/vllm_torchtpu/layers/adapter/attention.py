@@ -209,10 +209,20 @@ def _resolve_int8_kv_scales(
             with open(scales_path) as f:
                 cache[scales_path] = json.load(f)
             _resolve_int8_kv_scales._cache = cache
+        data = cache[scales_path]
+        layers_map = data.get("layers", data) if isinstance(data, dict) else {}
         layer_name = getattr(layer, "layer_name", "")
-        entry = cache[scales_path].get(layer_name)
+        entry = None
+        if isinstance(layers_map, dict):
+            entry = layers_map.get(layer_name)
+            if entry is None and layer_name.startswith("language_model."):
+                entry = layers_map.get(layer_name.removeprefix("language_model."))
+            if entry is None:
+                entry = layers_map.get(f"language_model.{layer_name}")
         if entry is not None:
             return float(entry["k_scale"]), float(entry["v_scale"])
+        if isinstance(data, dict) and "default_k_scale" in data and "default_v_scale" in data:
+            return float(data["default_k_scale"]), float(data["default_v_scale"])
 
     if k_scale == 1.0:
         k_scale = float(os.environ.get("VLLM_TPU_INT8_KV_K_SCALE", "0.0625"))
@@ -690,6 +700,8 @@ class PallasAttentionBackend(AttentionBackend):
         "fp8",
         "fp8_e4m3",
         "fp8_e5m2",
+        "int8",
+        "int8_swa_bf16",
     ]
 
     @staticmethod
@@ -1059,12 +1071,18 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 "PallasAttentionBackendImpl"
             )
 
+        vllm_config = get_current_vllm_config()
         self.kv_cache_quantized_dtype = None
-        # Only set kv_cache_quantized_dtype for fp8 KV cache
-        if _is_fp8_kv_cache_dtype(kv_cache_dtype):
-            self.kv_cache_quantized_dtype = TPU_STR_DTYPE_TO_TORCH_DTYPE[
-                kv_cache_dtype.lower().strip()
-            ]
+        kv_dtype_norm = kv_cache_dtype.lower().strip()
+        sw_dtype = getattr(vllm_config.cache_config, "sliding_window_cache_dtype", None)
+        if sliding_window is not None and sw_dtype:
+            kv_dtype_norm = sw_dtype.lower().strip()
+        if kv_dtype_norm == "int8_swa_bf16":
+            # Global (non-SWA) layers use INT8 KV; SWA layers keep BF16.
+            if sliding_window is None:
+                self.kv_cache_quantized_dtype = torch.int8
+        elif _is_fp8_kv_cache_dtype(kv_dtype_norm):
+            self.kv_cache_quantized_dtype = TPU_STR_DTYPE_TO_TORCH_DTYPE[kv_dtype_norm]
 
         # Store sinks for attention sink optimization
         self.sinks = sinks
@@ -1075,7 +1093,6 @@ class PallasAttentionBackendImpl(AttentionImpl):
             )
         # Cache the resolved config values during construction: compiled
         # forwards have no active vLLM config and must not look it up.
-        vllm_config = get_current_vllm_config()
         self.kv_layout = KV_LAYOUT_BY_VLLM_LAYOUT[
             vllm_config.cache_config.get_resolved_kv_cache_layout()
         ]
@@ -1087,6 +1104,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
             and self.kv_layout is batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
         )
         self.rpa_kernel = None
+        self._resolved_k_scale: float | None = None
+        self._resolved_v_scale: float | None = None
         # Populated by initialize_kernel() before torch.compile traces the
         # model. Forward can then reuse the custom op without resolving a PCP
         # mesh from inside Dynamo's fullgraph capture.
@@ -1113,6 +1132,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self.rpa_dcp_cache_kernel = None  # CACHE_ONLY pass, returns (out, lse)
         self.rpa_dcp_new_kernel = None  # NEW_TOKENS_ONLY pass, returns (out, lse)
         self.rpa_tree_cache_kernel = None  # Tree-DFlash2 CACHE_ONLY pass (out, lse)
+        self.rpa_tree_kv_write_kernel = None  # Tree-DFlash2 kv_update_only pass
         # Block-major bundled kernel and pre-allocated layer index. Initialized by
         # setup_bundled() after bundle allocation and prior to torch.compile tracing.
         # During profile_run, ctx.kv_cache_bundle is None and forward falls back to
@@ -1514,9 +1534,16 @@ class PallasAttentionBackendImpl(AttentionImpl):
 
         k_scale = v_scale = None
         if self.kv_cache_quantized_dtype:
-            k_scale, v_scale = _resolve_int8_kv_scales(
-                layer, self.kv_cache_quantized_dtype
-            )
+            if (
+                self._resolved_k_scale is not None
+                and self._resolved_v_scale is not None
+            ):
+                k_scale = self._resolved_k_scale
+                v_scale = self._resolved_v_scale
+            else:
+                k_scale, v_scale = _resolve_int8_kv_scales(
+                    layer, self.kv_cache_quantized_dtype
+                )
         if self.rpa_tree_cache_kernel is None:
             self.rpa_tree_cache_kernel, _ = _build_dcp_kernels(
                 sliding_window=self.sliding_window,
@@ -1531,15 +1558,16 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 decode_query_size=self.decode_query_size,
             )
 
-        prefix_lens = cast(torch.Tensor, attn_metadata.tree_prefix_lens)
         ancestor_mask = cast(torch.Tensor, attn_metadata.tree_ancestor_mask)
-        # 1. Prefix KV attention (CACHE_ONLY, returns (out, lse), no KV writes)
+        # 1. Prefix KV attention (CACHE_ONLY, returns (out, lse), skip_kv_update=True).
+        #    Note: batched_rpa CACHE_ONLY expects full seq_lens (= prefix_len + q_len)
+        #    and internally computes cache_len = seq_lens - q_len = prefix_len.
         prefix_out, prefix_lse = self.rpa_tree_cache_kernel(
             kv_cache,
             query,
             key,
             value,
-            prefix_lens,
+            attn_metadata.seq_lens,
             attn_metadata.block_tables,
             attn_metadata.query_start_loc,
             attn_metadata.request_distribution,
@@ -1575,19 +1603,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
         #    and compact_tree_kv_cache_5d can compact the winning path in-place.
         if (
             self.kv_sharing_target_layer_name is None
-            and "kv_update_only" in inspect.signature(self._kernel_entry).parameters
+            and self.rpa_tree_kv_write_kernel is not None
         ):
-            kv_write_kernel = self._build_rpa_kernel(
-                None,
-                k_scale,
-                v_scale,
-                skip_kv_update=False,
-                use_pcp_streaming=False,
-                cp_kv_cache_interleave_size=0,
-                block_major=self._bm_kernel,
-                kv_update_only=True,
-            )
-            kv_write_kernel(
+            self.rpa_tree_kv_write_kernel(
                 kv_cache,
                 query,
                 key,
@@ -1752,6 +1770,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
             k_scale_value, v_scale_value = _resolve_int8_kv_scales(
                 layer, self.kv_cache_quantized_dtype
             )
+            self._resolved_k_scale = k_scale_value
+            self._resolved_v_scale = v_scale_value
             if k_scale_value != 0.0 and v_scale_value != 0.0:
                 k_scale = k_scale_value
                 v_scale = v_scale_value
@@ -1779,6 +1799,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
             k_scale_value, v_scale_value = _resolve_int8_kv_scales(
                 layer, self.kv_cache_quantized_dtype
             )
+            self._resolved_k_scale = k_scale_value
+            self._resolved_v_scale = v_scale_value
             if k_scale_value != 0.0 and v_scale_value != 0.0:
                 k_scale = k_scale_value
                 v_scale = v_scale_value
@@ -1892,6 +1914,43 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 block_major=False,
                 kv_update_only=True,
             )
+
+        # Pre-build Tree-DFlash2 CACHE_ONLY + kv_update_only ops outside Dynamo
+        # so runtime `vllm_xargs={"tree_dflash2": true}` compiles cleanly into
+        # a single fused XLA graph with zero pallas.jax_op registration breaks.
+        if (
+            self.use_causal_mask
+            and not skip_kv_update
+            and not self._bm_kernel
+            and self.head_size != 64
+            and self._kernel_op_prefix != "pallas::rpa_kernel_local"
+            and vllm_config is not None
+            and vllm_config.speculative_config is not None
+            and vllm_config.speculative_config.method in ("dflash", "dflash2")
+        ):
+            self.rpa_tree_cache_kernel, _ = _build_dcp_kernels(
+                sliding_window=self.sliding_window,
+                sm_scale=self.scale,
+                logits_soft_cap=self.logits_soft_cap,
+                q_scale=None,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                cp_group_size=1,
+                cp_rank=0,
+                kv_layout=self.kv_layout,
+                decode_query_size=self.decode_query_size,
+            )
+            if "kv_update_only" in inspect.signature(self._kernel_entry).parameters:
+                self.rpa_tree_kv_write_kernel = self._build_rpa_kernel(
+                    None,
+                    k_scale,
+                    v_scale,
+                    skip_kv_update=False,
+                    use_pcp_streaming=False,
+                    cp_kv_cache_interleave_size=0,
+                    block_major=self._bm_kernel,
+                    kv_update_only=True,
+                )
 
     def runs_batched_rpa_schedule(self) -> bool:
         return False
@@ -2050,9 +2109,16 @@ class PallasAttentionBackendImpl(AttentionImpl):
             key = torch.nn.functional.pad(key, (0, pad_size))
             value = torch.nn.functional.pad(value, (0, pad_size))
         if self.kv_cache_quantized_dtype:
-            k_scale_value, v_scale_value = _resolve_int8_kv_scales(
-                layer, self.kv_cache_quantized_dtype
-            )
+            if (
+                self._resolved_k_scale is not None
+                and self._resolved_v_scale is not None
+            ):
+                k_scale_value = self._resolved_k_scale
+                v_scale_value = self._resolved_v_scale
+            else:
+                k_scale_value, v_scale_value = _resolve_int8_kv_scales(
+                    layer, self.kv_cache_quantized_dtype
+                )
             if k_scale_value == 0.0 or v_scale_value == 0.0:
                 raise ValueError("k_scale_float and v_scale_float must be non-zero")
             key, quantized_value = quantize_kv(
@@ -2116,9 +2182,16 @@ class PallasAttentionBackendImpl(AttentionImpl):
             cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
         k_scale_rpa = v_scale_rpa = None
         if self.kv_cache_quantized_dtype:
-            k_scale_rpa, v_scale_rpa = _resolve_int8_kv_scales(
-                layer, self.kv_cache_quantized_dtype
-            )
+            if (
+                self._resolved_k_scale is not None
+                and self._resolved_v_scale is not None
+            ):
+                k_scale_rpa = self._resolved_k_scale
+                v_scale_rpa = self._resolved_v_scale
+            else:
+                k_scale_rpa, v_scale_rpa = _resolve_int8_kv_scales(
+                    layer, self.kv_cache_quantized_dtype
+                )
         rpa_kernel = self._build_rpa_kernel(
             None,
             k_scale_rpa,

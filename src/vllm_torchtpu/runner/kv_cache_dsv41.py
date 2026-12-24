@@ -26,10 +26,12 @@ import torch
 from torch import Tensor
 from vllm.utils.math_utils import next_power_of_2, prev_power_of_2
 from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
     KVCacheConfig,
     KVCacheSpec,
     MLAAttentionSpec,
+)
+from vllm_torchtpu.core.kv_cache_compat import (
+    CircularBufferSpec,
     SlidingWindowMLASpec,
 )
 

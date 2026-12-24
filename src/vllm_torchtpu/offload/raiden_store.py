@@ -93,11 +93,12 @@ from vllm.config import VllmConfig
 from vllm.utils.network_utils import is_valid_ipv6_address, join_host_port
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    FullAttentionSpec,
     KVCacheConfig,
     MLAAttentionSpec,
-    SlidingWindowMLASpec,
 )
+import vllm.v1.kv_cache_interface as _kvi
+
+SlidingWindowMLASpec = getattr(_kvi, "SlidingWindowMLASpec", ())
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     LoadStoreSpec,
@@ -218,7 +219,6 @@ def _worker_kv_bytes_per_block(kv_cache_config: Any) -> int:
     """One worker's bytes per block, as vLLM's ``build_offloading_config``
     derives ``worker_kv_bytes_per_block`` from that worker's config."""
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
-        _group_kv_bytes_per_block,
         get_offloading_group_ids,
     )
 
@@ -230,7 +230,7 @@ def _worker_kv_bytes_per_block(kv_cache_config: Any) -> int:
     ):
         return kv_cache_config.kv_cache_tensors[0].size // kv_cache_config.num_blocks
     return sum(
-        _group_kv_bytes_per_block(kv_cache_config.kv_cache_groups[group_id])
+        int(kv_cache_config.kv_cache_groups[group_id].page_size_bytes)
         for group_id in get_offloading_group_ids(kv_cache_config)
     )
 
@@ -347,10 +347,17 @@ def has_multi_shapes_kv_caches() -> bool:
     Raises RuntimeError when nothing was recorded.
     """
     leaves = _require_all_ranks_leaf_kv_cache_specs()
-    geometries = {
+    mla_geometries = {
         _attention_geometry_key(leaf) for leaf in leaves if _is_mla_family_leaf(leaf)
     }
-    return len(geometries) > 1
+    if mla_geometries:
+        return len(mla_geometries) > 1
+    attn_geometries = {
+        _attention_geometry_key(leaf)
+        for leaf in leaves
+        if isinstance(unwrap_layer_spec(leaf), AttentionSpec)
+    }
+    return len(attn_geometries) > 1
 
 
 class RaidenLoadStoreSpec(LoadStoreSpec):
@@ -902,7 +909,33 @@ class RaidenOffloadingManager(OffloadingManager):
             if held:
                 self._store.release(held)
 
-    def prepare_load(self, keys, req_context: ReqContext) -> LoadStoreSpec:
+    def commit_hits(
+        self,
+        keys,
+        positions=None,
+        req_context: ReqContext | None = None,
+    ):
+        from vllm.v1.kv_offload.base import CommittedHits
+
+        del positions
+        if not keys:
+            return None
+        if req_context is not None:
+            self.touch(keys, req_context)
+        return CommittedHits(
+            sources=dict.fromkeys(keys, CacheHitSource.HOST),
+            readable=True,
+        )
+
+    def prepare_load(
+        self,
+        keys,
+        positions_or_ctx=None,
+        req_context: ReqContext | None = None,
+    ) -> LoadStoreSpec:
+        if req_context is None and isinstance(positions_or_ctx, ReqContext):
+            req_context = positions_or_ctx
+        assert req_context is not None
         keys = list(keys)
         sub_hashes = self._expand_keys(keys)
         # Split the batch by where the bytes are. A local sub-hash is pinned
@@ -1023,7 +1056,18 @@ class RaidenOffloadingManager(OffloadingManager):
             )
         return key_sources
 
-    def prepare_store(self, keys, req_context: ReqContext) -> PrepareStoreOutput | None:
+    def prepare_store(
+        self,
+        keys,
+        positions_or_ctx=None,
+        req_context: ReqContext | None = None,
+        *,
+        trigger=None,
+        drain: bool = False,
+    ) -> PrepareStoreOutput | None:
+        del trigger, drain
+        if req_context is None and isinstance(positions_or_ctx, ReqContext):
+            req_context = positions_or_ctx
         # The Raiden directory is the sole authority on what is stored: probe
         # it per key, so a key whose entries were displaced from the LRU is
         # re-offered here on its next appearance. A key is skipped only when
@@ -1115,6 +1159,15 @@ class RaidenOffloadingManager(OffloadingManager):
                 locality=Locality.LOCAL,
             )
         ]
+
+    def on_step_end(self, context=None):
+        from vllm.v1.kv_offload.base import StepResult
+
+        del context
+        return StepResult(
+            pending=self.has_pending_work(),
+            events=self.take_events(),
+        )
 
     def on_schedule_end(self, context: ScheduleEndContext) -> None:
         # Remote slices stashed by lookup() are consumed by prepare_load()
@@ -1868,11 +1921,11 @@ def multi_shapes_leaf_block_shape(
 
     Raises NotImplementedError for a leaf the per-array path cannot register.
     """
-    from vllm.v1.kv_cache_interface import CircularBufferSpec
+    CircularBufferSpec = getattr(_kvi, "CircularBufferSpec", ())
 
     spec = unwrap_layer_spec(leaf)
-    if (is_sliding_window_entry(leaf) and _is_mla_family_leaf(leaf)) or isinstance(
-        spec, CircularBufferSpec
+    if (is_sliding_window_entry(leaf) and _is_mla_family_leaf(leaf)) or (
+        CircularBufferSpec and isinstance(spec, CircularBufferSpec)
     ):
         return None
     if isinstance(spec, MLAAttentionSpec):
@@ -2116,8 +2169,9 @@ def _iter_named_kv_leaves(
     """Yield `(layer_name, spec)` for each full-attention, non-MLA (K/V)
     layer of `kv_cache_config`."""
     for group in kv_cache_config.kv_cache_groups:
+        is_full_group = is_full_attention_entry(group_representative_entry(group))
         for name, leaf in group_named_specs(group).items():
-            if isinstance(leaf, FullAttentionSpec) and not isinstance(
+            if is_full_group and isinstance(leaf, AttentionSpec) and not isinstance(
                 leaf, MLAAttentionSpec
             ):
                 yield name, leaf
@@ -2432,6 +2486,10 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
     def wait(self, job_ids: set[int]) -> None:
         # No-op on workers: jobs are drained centrally on the controller.
         return
+
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        # Ordering is handled by the controller's transfer completion fence.
+        self.wait(job_ids)
 
     def shutdown(self) -> None:
         self._stop_registration.set()
@@ -3063,7 +3121,8 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         self._manager: RaidenOffloadingManager | None = None
         self._worker: RaidenStoreOffloadingWorker | None = None
 
-    def get_manager(self) -> OffloadingManager:
+    def get_manager(self, offloading_parent=None) -> OffloadingManager:
+        del offloading_parent
         if self._manager is None:
             secondary_backend_configs: list[object] = []
             storage = self.storage_config

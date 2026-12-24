@@ -55,7 +55,11 @@ from vllm.distributed.parallel_state import (
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
-    get_mamba_prefill_checkpoint_position,
+)
+import vllm.v1.kv_cache_interface as _kvi
+
+get_mamba_prefill_checkpoint_position = getattr(
+    _kvi, "get_mamba_prefill_checkpoint_position", None
 )
 from vllm.v1.request import RequestStatus
 

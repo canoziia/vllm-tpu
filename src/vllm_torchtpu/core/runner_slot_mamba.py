@@ -64,7 +64,10 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MambaSpec
-from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+try:
+    from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+except ImportError:
+    KVCacheSpecRegistry = None  # type: ignore[assignment,misc]
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger

@@ -29,9 +29,33 @@ TPU_STR_DTYPE_TO_TORCH_DTYPE: dict[str, torch.dtype] = {
     "fp8_e5m2": torch.float8_e5m2,
     "fp8_ds_mla": torch.uint8,
     "int8": torch.int8,
+    "int8_swa_bf16": torch.bfloat16,
     "uint8": torch.uint8,
 }
 _BUILTIN_KV_CACHE_DTYPES = frozenset(TPU_STR_DTYPE_TO_TORCH_DTYPE) | {"auto"}
+
+
+def resolve_layer_kv_cache_dtype(
+    cache_dtype_str: str,
+    sliding_window: int | None,
+    fallback_dtype: torch.dtype,
+    layer_torch_dtype: torch.dtype | None = None,
+    sliding_window_cache_dtype: str | None = None,
+) -> torch.dtype:
+    """Resolve per-layer KV cache storage dtype (supports int8_swa_bf16).
+
+    Handles both unexpanded ``cache_dtype_str == "int8_swa_bf16"`` and
+    expanded ``cache_dtype_str == "int8"`` + ``sliding_window_cache_dtype == "bfloat16"``.
+    """
+    if cache_dtype_str.lower().strip() == "int8_swa_bf16":
+        return torch.bfloat16 if sliding_window is not None else torch.int8
+    if sliding_window is not None and sliding_window_cache_dtype:
+        sw_norm = sliding_window_cache_dtype.lower().strip()
+        if sw_norm != "auto" and sw_norm in TPU_STR_DTYPE_TO_TORCH_DTYPE:
+            return TPU_STR_DTYPE_TO_TORCH_DTYPE[sw_norm]
+    if layer_torch_dtype is not None and layer_torch_dtype != torch.uint8:
+        return layer_torch_dtype
+    return fallback_dtype
 
 
 def to_torch_dtype(dtype: str | torch.dtype) -> torch.dtype:

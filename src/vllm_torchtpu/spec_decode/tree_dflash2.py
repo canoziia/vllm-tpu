@@ -118,11 +118,20 @@ def build_dflash2_tree(
     linear_confidences = torch.cat(lin_confs, dim=1)  # [R, N]
 
     if branch_schedule is None:
-        # Allocate 1 node per depth first (preserving full depth-N chain for
-        # high-acceptance code/counting), then distribute remaining budget to
-        # shallow depths 0..5 where prose branches most!
-        remaining = max(0, tree_size - 1 - num_steps)
-        sched = [1] * min(num_steps, tree_size - 1)
+        budget = max(1, tree_size - 1)
+        if budget <= num_steps and budget >= 8:
+            # Fixed-window Tree-DFlash2 (e.g. T=16, budget=15 inside a K=15 slot):
+            # Reallocate low-acceptance tail positions (pos 8..14 have <1% accept
+            # on prose) into shallow multi-branch beams so the tree genuinely
+            # branches where prose uncertainty is highest!
+            base_depth = min(num_steps, max(5, budget // 2 + 1))
+            sched = [1] * base_depth
+            remaining = budget - base_depth
+        else:
+            # Expanded tree (e.g. T=24..48 > num_steps): keep full depth-N chain
+            # for code/counting and spend all extra budget branching shallow depths.
+            sched = [1] * min(num_steps, budget)
+            remaining = max(0, budget - len(sched))
         # Weight shallow depths heavily (depth 0, 1, 2, 3, 4, 5)
         shallow_weights = [4, 4, 3, 3, 2, 2, 1, 1]
         idx_w = 0

@@ -39,6 +39,11 @@ class TpuMultiprocExecutor(MultiprocExecutor):
         adopt_worker_num_gpu_blocks_override(self)
         return specs
 
+    def get_kv_cache_layer_configs(self):
+        specs = super().get_kv_cache_layer_configs()
+        adopt_worker_num_gpu_blocks_override(self)
+        return specs
+
     def determine_available_memory(self) -> list[int]:
         available = super().determine_available_memory()
         adopt_worker_num_gpu_blocks_override(self)

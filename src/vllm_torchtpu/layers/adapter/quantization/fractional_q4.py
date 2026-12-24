@@ -48,7 +48,8 @@ from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 
 from vllm_torchtpu.kernels.quantized_matmul.fractional_q4_kernel import (
     GROUP_SIZE,
-    fractional_q4_matmul_packed_u8,
+    default_groups_per_step,
+    fractional_q4_matmul_packed,
 )
 from vllm_torchtpu.layers.adapter.quantization.configs import (
     VllmQuantConfig,
@@ -82,104 +83,148 @@ _fq4_op_lock = Lock()
 
 def _fq4_w4a8_jax(
     x: jax.Array,
-    w_packed_u8: jax.Array,
+    w_pack_i8: jax.Array,
     w_scale: jax.Array,
     w_zp_scaled: jax.Array,
 ) -> jax.Array:
-    return fractional_q4_matmul_packed_u8(
-        x, w_packed_u8, w_scale, w_zp_scaled, quantize_activation=True
+    return fractional_q4_matmul_packed(
+        x, w_pack_i8, w_scale, w_zp_scaled, quantize_activation=True
     )
 
 
 def _fq4_w4a16_jax(
     x: jax.Array,
-    w_packed_u8: jax.Array,
+    w_pack_i8: jax.Array,
     w_scale: jax.Array,
     w_zp_scaled: jax.Array,
 ) -> jax.Array:
-    return fractional_q4_matmul_packed_u8(
-        x, w_packed_u8, w_scale, w_zp_scaled, quantize_activation=False
+    return fractional_q4_matmul_packed(
+        x, w_pack_i8, w_scale, w_zp_scaled, quantize_activation=False
     )
 
 
-def _get_fq4_op(quantize_activation: bool) -> Callable:
+def _ensure_fq4_ops() -> None:
+    """Register both W4A8 and W4A16 Pallas custom ops eagerly outside Dynamo."""
     global _fq4_w4a8_op, _fq4_w4a16_op
-    if quantize_activation and _fq4_w4a8_op is not None:
-        return _fq4_w4a8_op
-    if not quantize_activation and _fq4_w4a16_op is not None:
-        return _fq4_w4a16_op
-
+    if _fq4_w4a8_op is not None and _fq4_w4a16_op is not None:
+        return
     with _fq4_op_lock:
-        if quantize_activation:
-            if _fq4_w4a8_op is None:
-                op = pallas.jax_op("pallas::fractional_q4_w4a8", _fq4_w4a8_jax)
+        if _fq4_w4a8_op is None:
+            op = pallas.jax_op("pallas::fractional_q4_w4a8", _fq4_w4a8_jax)
 
-                def _fake_w4a8(x, w_packed_u8, w_scale, w_zp_scaled):
-                    del w_scale, w_zp_scaled
-                    return torch.empty(
-                        x.shape[0], w_packed_u8.shape[0], dtype=x.dtype, device=x.device
-                    )
+            def _fake_w4a8(x, w_pack_i8, w_scale, w_zp_scaled):
+                del w_scale, w_zp_scaled
+                return torch.empty(
+                    x.shape[0], w_pack_i8.shape[2], dtype=x.dtype, device=x.device
+                )
 
-                op.register_fake(_fake_w4a8)
-                _fq4_w4a8_op = op
-            return _fq4_w4a8_op
-        else:
-            if _fq4_w4a16_op is None:
-                op = pallas.jax_op("pallas::fractional_q4_w4a16", _fq4_w4a16_jax)
+            op.register_fake(_fake_w4a8)
+            _fq4_w4a8_op = op
+        if _fq4_w4a16_op is None:
+            op = pallas.jax_op("pallas::fractional_q4_w4a16", _fq4_w4a16_jax)
 
-                def _fake_w4a16(x, w_packed_u8, w_scale, w_zp_scaled):
-                    del w_scale, w_zp_scaled
-                    return torch.empty(
-                        x.shape[0], w_packed_u8.shape[0], dtype=x.dtype, device=x.device
-                    )
+            def _fake_w4a16(x, w_pack_i8, w_scale, w_zp_scaled):
+                del w_scale, w_zp_scaled
+                return torch.empty(
+                    x.shape[0], w_pack_i8.shape[2], dtype=x.dtype, device=x.device
+                )
 
-                op.register_fake(_fake_w4a16)
-                _fq4_w4a16_op = op
-            return _fq4_w4a16_op
+            op.register_fake(_fake_w4a16)
+            _fq4_w4a16_op = op
+
+
+def _get_fq4_op(quantize_activation: bool) -> Callable:
+    op = _fq4_w4a8_op if quantize_activation else _fq4_w4a16_op
+    if op is None:
+        _ensure_fq4_ops()
+        op = _fq4_w4a8_op if quantize_activation else _fq4_w4a16_op
+    assert op is not None
+    return op
 
 
 def fractional_q4_linear(
     x: torch.Tensor,
-    w_packed_u8: torch.Tensor,
+    w_pack_i8: torch.Tensor,
     w_scale: torch.Tensor,
     w_zp_scaled: torch.Tensor,
     *,
     quantize_activation: bool = True,
+    orig_n: int | None = None,
 ) -> torch.Tensor:
-    """Invoke Pallas TPU W4A8/W4A16 fractional_q4 linear."""
-    orig_shape = (*x.shape[:-1], w_packed_u8.shape[0])
+    """Invoke Pallas TPU W4A8/W4A16 fractional_q4 linear.
+
+    w_pack_i8: [G, 128, N_pad] int8 (K-major split-half packed signed int4)
+    w_scale:   [G, N_pad] bf16
+    w_zp_scaled: [G, N_pad] bf16
+    """
+    n_pad = w_pack_i8.shape[2]
+    n_out = orig_n if orig_n is not None else n_pad
+    orig_shape = (*x.shape[:-1], n_out)
     x_2d = x.reshape(-1, x.shape[-1])
-    out_2d = _get_fq4_op(quantize_activation)(x_2d, w_packed_u8, w_scale, w_zp_scaled)
+    out_2d = _get_fq4_op(quantize_activation)(x_2d, w_pack_i8, w_scale, w_zp_scaled)
+    if n_out < n_pad:
+        out_2d = out_2d[:, :n_out]
     return out_2d.reshape(orig_shape)
 
 
-def _repack_uint4_to_signed_int4_u8(weight_packed: torch.Tensor) -> torch.Tensor:
-    """Convert HF unsigned uint4 packed bytes (q in [0..15]) to signed int4
-    two's-complement packed bytes (q_s = q - 8 in [-8..7]).
+def _repack_hf_u8_to_kmajor_i8(
+    weight_packed: torch.Tensor,
+    pad_n_align: int = 128,
+) -> tuple[torch.Tensor, int]:
+    """Repack HF unsigned uint4 [N, K // 2] uint8 -> K-major split-half [G, 128, N_pad] int8.
 
-    Low nibble (bits 0..3) = even col, high nibble (bits 4..7) = odd col.
-    Note: subtracting 8 mod 16 is identical to XOR with 0x8 on each nibble,
-    i.e. XOR with 0x88 on every byte!
-      q=0 -> 0^8 = 8 (-8 in signed int4)
-      q=7 -> 7^8 = 15 (-1 in signed int4)
-      q=8 -> 8^8 = 0 (0 in signed int4)
-      q=15 -> 15^8 = 7 (+7 in signed int4)
+    Low nibble = signed q_s[g, 0:128], high nibble = signed q_s[g, 128:256],
+    where q_s = q - 8 in [-8, 7]. Pads N once at load time to a multiple of
+    `pad_n_align` if needed so forward never copies weights via jnp.pad.
     """
-    return torch.bitwise_xor(weight_packed, torch.tensor(0x88, dtype=torch.uint8, device=weight_packed.device))
+    n_out, half_k = weight_packed.shape
+    k_in = half_k * 2
+    n_groups = k_in // GROUP_SIZE
+
+    q_even = (weight_packed & 0x0F).to(torch.int8) - 8
+    q_odd = (weight_packed >> 4).to(torch.int8) - 8
+    q_s = torch.stack([q_even, q_odd], dim=-1).reshape(n_out, n_groups, GROUP_SIZE)
+    lo = q_s[:, :, :128].to(torch.uint8) & 0x0F
+    hi = (q_s[:, :, 128:].to(torch.uint8) & 0x0F) << 4
+    packed_i8 = (lo | hi).view(torch.int8).permute(1, 2, 0).contiguous()  # [G, 128, N]
+
+    n_pad = ((n_out + pad_n_align - 1) // pad_n_align) * pad_n_align
+    if n_pad > n_out:
+        packed_i8 = F.pad(packed_i8, (0, n_pad - n_out), value=0).contiguous()
+    return fresh_buffer(packed_i8), n_pad
 
 
 def _prepare_scales_and_zp(
     weight_scale: torch.Tensor,
     weight_offset: torch.Tensor,
+    n_pad: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Convert [N, G] fp16 scale/offset to [G, 1, N] fp32 scale and (offset+8)*scale."""
+    """Convert [N, G] fp16 scale/offset directly to pre-packed 3D [g_tiles, g_blk_pad, N_pad] bf16.
+
+    Pre-packing once at load time eliminates all 418 per-step reshape/pad/copy-done
+    XLA ops (~1.0 ms/step on TPU v6e-1) because Pallas BlockSpec reads [1, g_blk_pad, bn]
+    directly with zero runtime transformation.
+    """
+    n_out, n_groups = int(weight_scale.shape[0]), int(weight_scale.shape[1])
     scale_f32 = weight_scale.to(torch.float32)
     offset_f32 = weight_offset.to(torch.float32)
     zp_scaled_f32 = (offset_f32 + 8.0) * scale_f32
-    # Kernel layout: [G, 1, N] contiguous fp32
-    w_scale_k = fresh_buffer(scale_f32.transpose(0, 1).contiguous().unsqueeze(1))
-    w_zp_k = fresh_buffer(zp_scaled_f32.transpose(0, 1).contiguous().unsqueeze(1))
-    return w_scale_k, w_zp_k
+    w_scale_k = scale_f32.transpose(0, 1).contiguous().to(torch.bfloat16)
+    w_zp_k = zp_scaled_f32.transpose(0, 1).contiguous().to(torch.bfloat16)
+    if n_pad > n_out:
+        w_scale_k = F.pad(w_scale_k, (0, n_pad - n_out), value=0.0).contiguous()
+        w_zp_k = F.pad(w_zp_k, (0, n_pad - n_out), value=0.0).contiguous()
+
+    g_blk = default_groups_per_step(n_groups)
+    g_tiles = n_groups // g_blk
+    g_blk_pad = ((g_blk + 7) // 8) * 8
+    ws_3d = w_scale_k.reshape(g_tiles, g_blk, n_pad)
+    wz_3d = w_zp_k.reshape(g_tiles, g_blk, n_pad)
+    if g_blk_pad > g_blk:
+        pad_g = g_blk_pad - g_blk
+        ws_3d = F.pad(ws_3d, (0, 0, 0, pad_g), value=0.0).contiguous()
+        wz_3d = F.pad(wz_3d, (0, 0, 0, pad_g), value=0.0).contiguous()
+    return fresh_buffer(ws_3d), fresh_buffer(wz_3d)
 
 
 # ---------------------------------------------------------------------------
@@ -261,12 +306,17 @@ class VllmFractionalQ4LinearMethod(LinearMethodBase):
         layer.register_parameter("weight_offset", weight_offset)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        w_signed_u8 = fresh_buffer(_repack_uint4_to_signed_int4_u8(layer.weight_packed.data))
-        w_scale_k, w_zp_k = _prepare_scales_and_zp(
-            layer.weight_scale.data, layer.weight_offset.data
+        _ensure_fq4_ops()
+        orig_n = int(layer.weight_packed.shape[0])
+        w_pack_i8, n_pad = _repack_hf_u8_to_kmajor_i8(
+            layer.weight_packed.data, pad_n_align=128
         )
+        w_scale_k, w_zp_k = _prepare_scales_and_zp(
+            layer.weight_scale.data, layer.weight_offset.data, n_pad=n_pad
+        )
+        layer._fq4_orig_n = orig_n
         replace_parameter(
-            layer, "weight_packed", Parameter(w_signed_u8, requires_grad=False)
+            layer, "weight_packed", Parameter(w_pack_i8, requires_grad=False)
         )
         replace_parameter(
             layer, "weight_scale", Parameter(w_scale_k, requires_grad=False)
@@ -291,6 +341,7 @@ class VllmFractionalQ4LinearMethod(LinearMethodBase):
             layer.weight_scale,
             layer.weight_offset,
             quantize_activation=self.quantize_activation,
+            orig_n=getattr(layer, "_fq4_orig_n", None),
         )
         if bias is not None:
             out = out + bias
@@ -364,15 +415,18 @@ class VllmFractionalQ4EmbeddingMethod(QuantizeMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if self.is_lm_head:
-            # Prepare for W4A8 Pallas matmul (same layout as linear).
-            w_signed_u8 = fresh_buffer(
-                _repack_uint4_to_signed_int4_u8(layer.weight_packed.data)
+            # Pad lm_head vocab N once to a 4096-aligned width (202048 -> 204800, +1.3%)
+            # so Pallas uses bn=4096 with ZERO runtime weight padding!
+            orig_n = int(layer.weight_packed.shape[0])
+            w_pack_i8, n_pad = _repack_hf_u8_to_kmajor_i8(
+                layer.weight_packed.data, pad_n_align=4096
             )
             w_scale_k, w_zp_k = _prepare_scales_and_zp(
-                layer.weight_scale.data, layer.weight_offset.data
+                layer.weight_scale.data, layer.weight_offset.data, n_pad=n_pad
             )
+            layer._fq4_orig_n = orig_n
             replace_parameter(
-                layer, "weight_packed", Parameter(w_signed_u8, requires_grad=False)
+                layer, "weight_packed", Parameter(w_pack_i8, requires_grad=False)
             )
             replace_parameter(
                 layer, "weight_scale", Parameter(w_scale_k, requires_grad=False)
@@ -381,15 +435,22 @@ class VllmFractionalQ4EmbeddingMethod(QuantizeMethodBase):
                 layer, "weight_offset", Parameter(w_zp_k, requires_grad=False)
             )
         else:
-            # Keep [V, K/2] uint8 (unsigned q) + [V, G] bf16 scale & zp_scaled
-            # for ultra-fast row gather + dequant in embedding().
-            w_scale_bf16 = fresh_buffer(layer.weight_scale.data.to(torch.bfloat16))
-            w_offset_bf16 = fresh_buffer(layer.weight_offset.data.to(torch.bfloat16))
+            # Keep [V, K/2] uint8 (unsigned q) + [V, G_pad] bf16 scale & offset.
+            # Pad minor dim G (26) -> 128 once at load time so XLA never copies the
+            # entire [202048, 26] table to row-major T(8,128) layout on every decode step!
+            orig_g = int(layer.weight_scale.shape[1])
+            g_pad = ((orig_g + 127) // 128) * 128
+            layer._fq4_embed_orig_g = orig_g
+            w_scale_bf16 = layer.weight_scale.data.to(torch.bfloat16)
+            w_offset_bf16 = layer.weight_offset.data.to(torch.bfloat16)
+            if g_pad > orig_g:
+                w_scale_bf16 = F.pad(w_scale_bf16, (0, g_pad - orig_g), value=0.0).contiguous()
+                w_offset_bf16 = F.pad(w_offset_bf16, (0, g_pad - orig_g), value=0.0).contiguous()
             replace_parameter(
-                layer, "weight_scale", Parameter(w_scale_bf16, requires_grad=False)
+                layer, "weight_scale", Parameter(fresh_buffer(w_scale_bf16), requires_grad=False)
             )
             replace_parameter(
-                layer, "weight_offset", Parameter(w_offset_bf16, requires_grad=False)
+                layer, "weight_offset", Parameter(fresh_buffer(w_offset_bf16), requires_grad=False)
             )
         if layer.weight_packed.device.type == "tpu":
             synchronize_tensors(
@@ -398,8 +459,9 @@ class VllmFractionalQ4EmbeddingMethod(QuantizeMethodBase):
 
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
         packed_rows = F.embedding(input_, layer.weight_packed)  # [..., K/2] uint8
-        scale_rows = F.embedding(input_, layer.weight_scale)  # [..., G] bf16
-        offset_rows = F.embedding(input_, layer.weight_offset)  # [..., G] bf16
+        orig_g = getattr(layer, "_fq4_embed_orig_g", int(layer.weight_scale.shape[1]))
+        scale_rows = F.embedding(input_, layer.weight_scale)[..., :orig_g]  # [..., G] bf16
+        offset_rows = F.embedding(input_, layer.weight_offset)[..., :orig_g]  # [..., G] bf16
 
         q_even = (packed_rows & 0x0F).to(torch.float32)
         q_odd = (packed_rows >> 4).to(torch.float32)
@@ -423,6 +485,7 @@ class VllmFractionalQ4EmbeddingMethod(QuantizeMethodBase):
             layer.weight_scale,
             layer.weight_offset,
             quantize_activation=True,
+            orig_n=getattr(layer, "_fq4_orig_n", None),
         )
         if bias is not None:
             out = out + bias

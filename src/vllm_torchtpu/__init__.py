@@ -879,7 +879,7 @@ def _patch_vllm_offloading_config_build() -> None:
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
         config as offloading_config_module,
     )
-    from vllm.v1.kv_cache_interface import iter_layer_specs
+    from vllm_torchtpu.core.kv_cache_compat import group_representative_spec
 
     if getattr(offloading_config_module, "_tpu_offloading_config_patch", False):
         return
@@ -919,8 +919,9 @@ def _patch_vllm_offloading_config_build() -> None:
 
         def logical_group(group):
             tokens_per_block = group.tokens_per_block * pcp
-            group_spec = kv_cache_config.kv_cache_groups[group.group_id].kv_cache_spec
-            layer_spec = next(iter(iter_layer_specs(group_spec)))
+            layer_spec = group_representative_spec(
+                kv_cache_config.kv_cache_groups[group.group_id]
+            )
             return replace(
                 group,
                 tokens_per_block=tokens_per_block,
@@ -980,8 +981,10 @@ def _patch_vllm_offload_all_ranks_kv_bytes() -> None:
     )
 
     marker = "_tpu_all_ranks_kv_bytes_patch"
-    original_generate = engine_core_module.generate_scheduler_kv_cache_config
-    if not original_generate.__dict__.get(marker, False):
+    original_generate = getattr(
+        engine_core_module, "generate_scheduler_kv_cache_config", None
+    )
+    if original_generate is not None and not original_generate.__dict__.get(marker, False):
 
         def generate_scheduler_kv_cache_config_tpu(kv_cache_configs):
             record_all_ranks_kv_bytes_per_block(kv_cache_configs)
@@ -1061,13 +1064,18 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
     from dataclasses import replace
 
     from vllm.utils.math_utils import cdiv
+    import vllm.v1.kv_cache_interface as _kvi
+
+    FullAttentionSpec = getattr(_kvi, "FullAttentionSpec", None)
+    UniformTypeKVCacheSpecs = getattr(_kvi, "UniformTypeKVCacheSpecs", None)
+    if FullAttentionSpec is None or UniformTypeKVCacheSpecs is None:
+        return
+
     from vllm.v1.core import kv_cache_coordinator, kv_cache_planning, kv_cache_utils
     from vllm.v1.kv_cache_interface import (
         AttentionSpec,
-        FullAttentionSpec,
         KVCacheSpec,
         MambaSpec,
-        UniformTypeKVCacheSpecs,
     )
 
     def full_attention_max_memory_usage_bytes(self, vllm_config):
@@ -1416,8 +1424,12 @@ def _dcp_fine_prefix_match_unit(kv_cache_config, vllm_config) -> int | None:
     ``_patch_vllm_offload_fine_prefix_alignment`` for the one load case that
     needs care.
     """
+    import vllm.v1.kv_cache_interface as _kvi
+
+    UniformTypeKVCacheSpecs = getattr(_kvi, "UniformTypeKVCacheSpecs", None)
+    if UniformTypeKVCacheSpecs is None:
+        return None
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
     from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
     cache_config = vllm_config.cache_config
@@ -1611,9 +1623,13 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
         manager.cache_hit_alignment_tokens = hash_block_size
 
     @functools.wraps(original_find)
-    def find_longest_cache_hit(self, block_hashes, max_cache_hit_length):
+    def find_longest_cache_hit(
+        self, block_hashes, max_cache_hit_length, *args, **kwargs
+    ):
         if not self.enable_partial_hash_hits:
-            return original_find(self, block_hashes, max_cache_hit_length)
+            return original_find(
+                self, block_hashes, max_cache_hit_length, *args, **kwargs
+            )
         # Same as upstream but aligned to the hash unit, which switches
         # FullAttentionManager to its fine-grained probe; a hit ending inside
         # a block is then CoW-copied by the manager on allocation.
@@ -1988,7 +2004,7 @@ def _patch_vllm_same_step_prefix_hits() -> None:
     original_insert_block_hash = BlockPool._insert_block_hash
     original_get_cached_block = BlockPool.get_cached_block
     original_new_step_starts = KVCacheManager.new_step_starts
-    original_gpu_cached = AuxOutputSchedulerConnector._gpu_cached
+    original_gpu_cached = getattr(AuxOutputSchedulerConnector, "_gpu_cached", None)
 
     def unwritten_block_ids(pool) -> set[int]:
         return pool.__dict__.setdefault("_tpu_unwritten_block_ids", set())
@@ -2017,25 +2033,26 @@ def _patch_vllm_same_step_prefix_hits() -> None:
         unwritten_block_ids(self.block_pool).clear()
         return original_new_step_starts(self, *args, **kwargs)
 
-    # The connector asks whether a block is still cached, so the set is taken
-    # out of the pool for the call and the filter lets every block through.
-    # Upstream's lookup still runs on the pool's own `get_cached_block`.
-    @functools.wraps(original_gpu_cached)
-    def _gpu_cached(self, block_hash):
-        pool_state = self._manager.block_pool.__dict__
-        unwritten = pool_state.pop("_tpu_unwritten_block_ids", None)
-        try:
-            return original_gpu_cached(self, block_hash)
-        finally:
-            if unwritten is not None:
-                pool_state["_tpu_unwritten_block_ids"] = unwritten
+    wrappers = [_insert_block_hash, get_cached_block, new_step_starts]
+    if original_gpu_cached is not None:
+        @functools.wraps(original_gpu_cached)
+        def _gpu_cached(self, block_hash):
+            pool_state = self._manager.block_pool.__dict__
+            unwritten = pool_state.pop("_tpu_unwritten_block_ids", None)
+            try:
+                return original_gpu_cached(self, block_hash)
+            finally:
+                if unwritten is not None:
+                    pool_state["_tpu_unwritten_block_ids"] = unwritten
 
-    for wrapper in (_insert_block_hash, get_cached_block, new_step_starts, _gpu_cached):
+        wrappers.append(_gpu_cached)
+        AuxOutputSchedulerConnector._gpu_cached = _gpu_cached
+
+    for wrapper in wrappers:
         wrapper._tpu_same_step_prefix_hit_patch = True
     BlockPool._insert_block_hash = _insert_block_hash
     BlockPool.get_cached_block = get_cached_block
     KVCacheManager.new_step_starts = new_step_starts
-    AuxOutputSchedulerConnector._gpu_cached = _gpu_cached
     logger.info(
         "Applied TPU patch: no prefix-cache hits on blocks the "
         "current step has not written."

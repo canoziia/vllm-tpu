@@ -52,7 +52,9 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+import vllm.v1.kv_cache_interface as _kvi
+
+UniformTypeKVCacheSpecs = getattr(_kvi, "UniformTypeKVCacheSpecs", None)
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.gdn_pool_layout import (
@@ -1470,7 +1472,10 @@ def _dsv4_layer_spec(group_spec: Any, layer_name: str) -> Any:
     closure in `KVCacheManager.initialize_kv_cache`
     (`runner/kv_cache_manager.py`) unwraps the same way before allocating.
     """
-    if not isinstance(group_spec, UniformTypeKVCacheSpecs):
+    if not (
+        (UniformTypeKVCacheSpecs is not None and isinstance(group_spec, UniformTypeKVCacheSpecs))
+        or hasattr(group_spec, "kv_cache_specs")
+    ):
         return group_spec
     specs = group_spec.kv_cache_specs
     try:

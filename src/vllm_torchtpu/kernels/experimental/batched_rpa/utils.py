@@ -124,6 +124,17 @@ def convert_to_target_bitwidth(val, target_bitwidth: int, kv_dtype: jnp.dtype):
     curr_bitwidth = jax.dtypes.itemsize_bits(curr_dtype)
     assert target_bitwidth != curr_bitwidth, "No conversion is needed."
 
+    # Mosaic TPU does not support direct 8-bit bitcast(uint8 -> int8).
+    # Unpack 4 packed signed int8 bytes from uint32 via 32-bit arithmetic shifts
+    # into bfloat16 directly, preserving exact signed [-127, 127] values.
+    if kv_dtype == jnp.int8 and curr_bitwidth == 32 and target_bitwidth == 8:
+        val_i32 = pltpu.bitcast(val, jnp.int32)
+        b0 = ((val_i32 << 24) >> 24).astype(jnp.bfloat16)
+        b1 = ((val_i32 << 16) >> 24).astype(jnp.bfloat16)
+        b2 = ((val_i32 << 8) >> 24).astype(jnp.bfloat16)
+        b3 = (val_i32 >> 24).astype(jnp.bfloat16)
+        return [(b0, b1), (b2, b3)]
+
     # We split val into two vals (left and right) where each have half of the
     # original bitwidth.
     next_bitwidth = curr_bitwidth // 2

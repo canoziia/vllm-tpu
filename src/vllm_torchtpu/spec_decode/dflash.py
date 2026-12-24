@@ -494,7 +494,8 @@ class DFlashProposer:
                 proj is None
                 or not hasattr(proj, "weight_packed")
                 or not hasattr(proj, "weight_scale")
-                or not hasattr(proj, "weight_zp_scaled")
+                or not hasattr(proj, "weight_offset")
+                or proj.weight_packed.ndim != 3
             ):
                 return
             projs.append(proj)
@@ -504,16 +505,19 @@ class DFlashProposer:
         scale_slices = []
         zp_slices = []
         for proj, q_sz in zip(projs, q_sizes, strict=True):
-            # weight_packed: [N_qkv, K/2]; weight_scale/zp: [G, 1, N_qkv]
-            packed_slices.append(proj.weight_packed.data[q_sz:])
-            scale_slices.append(proj.weight_scale.data[:, :, q_sz:])
-            zp_slices.append(proj.weight_zp_scaled.data[:, :, q_sz:])
+            # K-major split-half layout:
+            #   weight_packed: [G, 128, N_pad] int8;
+            #   weight_scale/offset: [G, N_pad] or pre-packed [g_tiles, g_blk_pad, N_pad] bf16
+            orig_n = getattr(proj, "_fq4_orig_n", proj.weight_packed.shape[2])
+            packed_slices.append(proj.weight_packed.data[:, :, q_sz:orig_n])
+            scale_slices.append(proj.weight_scale.data[..., q_sz:orig_n])
+            zp_slices.append(proj.weight_offset.data[..., q_sz:orig_n])
 
         self_model._fused_fq4_kv_packed_u8 = torch.cat(
-            packed_slices, dim=0
+            packed_slices, dim=2
         ).contiguous()
-        self_model._fused_fq4_kv_scale = torch.cat(scale_slices, dim=2).contiguous()
-        self_model._fused_fq4_kv_zp_scaled = torch.cat(zp_slices, dim=2).contiguous()
+        self_model._fused_fq4_kv_scale = torch.cat(scale_slices, dim=-1).contiguous()
+        self_model._fused_fq4_kv_zp_scaled = torch.cat(zp_slices, dim=-1).contiguous()
         self_model._fused_fq4_kv_quantize_act = bool(
             getattr(getattr(projs[0], "quant_method", None), "quantize_activation", False)
         )
@@ -528,8 +532,8 @@ class DFlashProposer:
             "Fused %d fractional_q4 draft context KV projections into a single "
             "[%d, %d] packed W4 GEMM (quantize_act=%s).",
             len(projs),
-            self_model._fused_fq4_kv_packed_u8.shape[0],
-            self_model._fused_fq4_kv_packed_u8.shape[1] * 2,
+            self_model._fused_fq4_kv_packed_u8.shape[2],
+            self_model._fused_fq4_kv_packed_u8.shape[0] * 256,
             self_model._fused_fq4_kv_quantize_act,
         )
 

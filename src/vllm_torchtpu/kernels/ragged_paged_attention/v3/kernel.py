@@ -189,8 +189,10 @@ def ref_ragged_paged_attention(
                 q = jnp.clip(q, min=minval, max=maxval)
             q = q.astype(k.dtype)
 
+        k_ref = k.astype(q.dtype) if jnp.issubdtype(k.dtype, jnp.integer) else k
+        v_ref = v.astype(q.dtype) if jnp.issubdtype(v.dtype, jnp.integer) else v
         attn = jnp.einsum(
-            "qhd,khd->hqk", q, k, preferred_element_type=jnp.float32
+            "qhd,khd->hqk", q, k_ref, preferred_element_type=jnp.float32
         ).astype(out_dtype)
         attn *= sm_scale
         if k_scale is not None:
@@ -209,9 +211,9 @@ def ref_ragged_paged_attention(
             if sliding_window is not None:
                 mask = jnp.logical_and(mask, q_span < kv_span + sliding_window)
             attn = jnp.where(mask, attn, mask_value)
-        attn = jax.nn.softmax(attn, axis=-1).astype(v.dtype)
+        attn = jax.nn.softmax(attn, axis=-1).astype(v_ref.dtype)
 
-        out = jnp.einsum("hqk,khd->qhd", attn, v).astype(out_dtype)
+        out = jnp.einsum("hqk,khd->qhd", attn, v_ref).astype(out_dtype)
         if v_scale is not None:
             out *= v_scale
 
@@ -888,6 +890,21 @@ def _ragged_paged_attention_kernel_loop(
         kv_idx_in_load = kv_head_idx % num_kv_per_load
         kv = strided_load(kv_ref, start + offset, sz, step)
         bitwidth = 32 // kv_packing
+        if jnp.issubdtype(kv_dtype, jnp.integer):
+            # Signed integer KV cache (e.g. int8): sign-extend each packed byte
+            # via 32-bit arithmetic shifts and cast to q_dtype (bf16) in registers.
+            # HBM storage and DMA buffers stay 4x-packed int8.
+            shift_k = kv_idx_in_load * 2 * bitwidth
+            shift_v = shift_k + bitwidth
+            k_i32 = (kv.astype(jnp.int32) << (32 - bitwidth - shift_k)) >> (
+                32 - bitwidth
+            )
+            v_i32 = (kv.astype(jnp.int32) << (32 - bitwidth - shift_v)) >> (
+                32 - bitwidth
+            )
+            k = k_i32.astype(jnp.float32).astype(q_dtype)
+            v = v_i32.astype(jnp.float32).astype(q_dtype)
+            return k, v
         repack_ty = jnp.dtype(f"uint{bitwidth}")
         k = kv >> (kv_idx_in_load * 2 * bitwidth)
         v = k >> bitwidth
@@ -1489,9 +1506,12 @@ def static_validate_inputs(
         raise ValueError(
             f"Expected {kv_cache.dtype=} to be equal to {k.dtype=} and {v.dtype=}."
         )
-    # Integer kv quantization is currently not supported.
-    if not jnp.issubdtype(kv_cache.dtype, jnp.floating):
-        raise ValueError(f"Expected {kv_cache.dtype=} to be a floating point.")
+    # Support floating-point KV caches (bf16/fp16/fp8) and signed int8 KV caches
+    # (dequantized on-the-fly in VMEM/registers during load_bkv).
+    if not (jnp.issubdtype(kv_cache.dtype, jnp.floating) or kv_cache.dtype == jnp.int8):
+        raise ValueError(
+            f"Expected {kv_cache.dtype=} to be a floating point or int8."
+        )
     if kv_packing != get_dtype_packing(kv_cache.dtype):
         raise ValueError(f"{kv_packing=} does not match with {kv_cache.dtype=}")
 
@@ -1608,6 +1628,10 @@ def get_default_block_sizes(
     min_bkv_sz_to_peak = (
         16 * 1024 * 1024 * kv_packing // 4 // head_dim // num_kv_heads_x2
     )
+    if jnp.issubdtype(kv_dtype, jnp.integer):
+        # Unpacking int8 -> bf16 in registers increases working set 2x; cap
+        # decode bkv_sz/bkv_csz to 2048 so VMEM stays comfortably < 32 MiB on v6e.
+        min_bkv_sz_to_peak = min(min_bkv_sz_to_peak, 2048)
 
     match tpu_version:
         case 5 | 6:
