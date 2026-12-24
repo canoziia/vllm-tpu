@@ -16,25 +16,26 @@ All measurements below were collected live on **Google Colab TPU v6e-1 (Trillium
 
 | Metric | Target | Silicon Roofline (TPU v6e-1) | Measured Live (TPU v6e-1) |
 |---|---|---|---|
-| **Cold Prefill INT8 MFU (4K / 8K / 16K)** | **35–50% INT8 MFU** | `1,836 TOPS` INT8 MXU | **`39.7%` (4K, `13,765 tok/s`) / `37.4%` (8K, `12,940 tok/s`) / `35.7%` (16K, `12,362 tok/s`)** |
-| **Single-Stream Decode `c=1, spec_k=0`** | ~100 tok/s / ~10 ms | `8.55 ms` nominal peak / **`10.02 ms` measured 24L zero-compute DMA floor (`1,364 GB/s`)** | **`77.52 tok/s` (`12.90 ms/step`)** — **20% faster than TrillEngine (`64.7 tok/s`, `15.45 ms`)** |
-| **Single-Stream Speculative `c=1, spec_k=15` (Prose)** | **200+ tok/s** | Minimal step delta (`+2.3 ms`) | **`216.5–238.5 tok/s`** (`15.26–15.49 ms/step`, `3.29–3.66` tok/step, **2.8–3.1×**) |
-| **Single-Stream Speculative `c=1, spec_k=15` (Code)** | — | — | **`459.2–471.7 tok/s`** (`15.31–15.56 ms/step`, `6.94–7.25` tok/step, **6.0–6.2×**) |
-| **Single-Stream Speculative `c=1, spec_k=15` (Counting)** | — | — | **`1,025.2 tok/s`** (`15.21 ms/step`, `15.15` tok/step, **13.2×**) |
-| **Multi-Concurrency `spec_k=0` (`c=32 / 64 / 128`)** | Strong scaling | INT8 ridge `M_ridge ≈ 287` | **`2,340 tok/s` (`c=32`, 92.1% ret.) / `4,288 tok/s` (`c=64`, 82.0% ret.) / `6,335 tok/s` (`c=128`, 64% steady ret.)** |
+| **Cold Prefill INT8 MFU (4K / 8K / 16K)** | **35–50% INT8 MFU** | `1,836 TOPS` INT8 MXU | **`43.0%` (4K, `15,270 tok/s`) / `39.9%` (8K, `14,005 tok/s`) / `38.8%` (16K, `13,351 tok/s`)** |
+| **Single-Stream Decode `c=1, spec_k=0`** | ~100 tok/s / ~10 ms | `8.55 ms` nominal peak / **`10.02 ms` measured 24L zero-compute DMA floor (`1,364 GB/s`)** | **`77.5–78.4 tok/s` (`12.76–12.90 ms/step`)** — **20%+ faster than TrillEngine (`64.7 tok/s`, `15.45 ms`)** |
+| **Single-Stream Linear Spec `c=1, spec_k=15` (Prose)** | **200+ tok/s** | Minimal step delta (`+2.3 ms`) | **`239.7 tok/s`** (`15.20 ms/step`, `3.62` tok/step, **3.09×**) |
+| **Single-Stream Linear Spec `c=1, spec_k=15` (Code / Counting)** | — | — | **`372.4–471.7 tok/s` code / `1,031.0 tok/s` counting** (`15.12–15.24 ms/step`) |
+| **Single-Stream Tree-DFlash2 `c=1, T=32`** | Net-positive over `lin15` | Single-pass Pallas tree RPA + donated `0.50 ms` KV compact (`+0.33 ms` vs `lin15`) | **`543.9 tok/s` (`8.33 t/st`, `+46%` vs `lin15` on `code`) / `231.4 tok/s` (`+36%` on Raft prose) / `1,004.8 tok/s` counting** (`15.52–15.56 ms/step`) |
+| **Multi-Concurrency `spec_k=0` (`c=32 / 64 / 128`)** | **7,500+ tok/s** at `c=128` | INT8 ridge `M_ridge ≈ 287` | **`2,388 tok/s` (`c=32`, 95% ret.) / `4,582 tok/s` (`c=64`, 91% ret.) / `8,043 tok/s` SSE (`8,351 tok/s` batched, `15.33 ms/step`, 83.2% ret. at `c=128`!)** |
 | **Multi-Concurrency Speculative (`c=32, spec_k=4`)** | — | — | **`2,430.7 tok/s`** aggregate (`3.15` accepted tok/step) |
-| **Host-RAM KV Offload (`11.2K` tok, post-reset)** | LMCache-class | PCIe/Host DMA restore | **`77.8 ms`** vs `933.3 ms` fast cold prefill (**`12.0×` speedup**; `44.2 ms` warm HBM = **`21.1×`**) |
+| **Host-RAM KV Offload (`11.2K` / `4K` tok)** | LMCache-class | PCIe/Host DMA restore | **`77.8 ms`** (`11.2K`, **`12.0×`**) / **`26.7 ms`** (`4K`, **`10.7×`**) |
 
 ---
 
 ## 1. Optimization Progression (Live TPU v6e-1)
 
-| Stage | Key Optimization | `c=1 spec_k=0` | `c=32 spec_k=0` (Retention) | `c=128 spec_k=0` | 4K / 8K Cold Prefill **INT8 MFU** |
+| Stage | Key Optimization | `c=1 spec_k=0` | `c=32 spec_k=0` (Retention) | `c=128 spec_k=0` | 4K / 8K / 16K Cold Prefill **INT8 MFU** |
 |---|---|---:|---:|---:|---:|
 | 0. Initial bring-up | Eager `MuseGlimmerModel` (406 `tt_jit_*` launches/step) | `8.6 tok/s` (`175 ms`) | — | — | — |
 | 1. Single-graph compile | `@support_torch_compile` 52L `subgraph_0` + cached INT8 KV scales | `73.7 tok/s` (`13.57 ms`) | `1,436 tok/s` (`57%`) | — | `19.5%` (`6,752 tok/s`) |
 | 2. 3D scales + single-K-tile | Pre-packed 3D scales, fused `x_scale` epilogue, padded `embed_tokens` | `76.0 tok/s` (`13.15 ms`) | `1,553 tok/s` (`62%`) | — | `21.6%` (`7,464 tok/s`) |
-| 3. Interleaved `bitcast` + MXU prefill + RPA `bkv=512` | `XOR 0x88` + `pltpu.bitcast`, in-kernel quant, MXU ZP, per-channel INT8 MXU prefill (`M>=4096`), RPA decode `bkv_sz=512`, `M=64/128 bn=1664 acc_bf16` | **`77.52 tok/s` (`12.90 ms`)** | **`2,340 tok/s` (`92.1%`)** | **`6,335 tok/s` (`64%`)** | **`39.7%` (4K) / `37.4%` (8K)** |
+| 3. Interleaved `bitcast` + MXU prefill + RPA `bkv=512` | `XOR 0x88` + `pltpu.bitcast`, in-kernel quant, MXU ZP, per-channel INT8 MXU prefill (`M>=4096`), RPA decode `bkv_sz=512` | `77.52 tok/s` (`12.90 ms`) | `2,340 tok/s` (`92.1%`) | `6,335 tok/s` (`64%`) | `39.7%` / `37.4%` / `35.7%` |
+| 4. Fused SwiGLU + 3D `qk_norm`/RoPE + Hybrid `batched_rpa` (`bkv=512`) + Single-Pass Donated `Tree32` | Single-dot fused `gate_up + SiLU*up` (`half_bn=768`), zero-buffer 3D FP32 `qk_norm+RoPE` (`as_strided=0`), compile-time hybrid RPA (`M<=32 -> rpa_v3`, `M>=64 -> batched_rpa` with TPU v6e `decode_max_bkv_sz=512`), `o_proj bn=1664`, `qkvg bn=2176`, single-pass `rpa_tree_kernel` + donated `pallas::tree_kv_compact_5d` (`15.52 ms/step`) | **`77.5–78.4 tok/s` (`12.76–12.90 ms`)** | **`2,388 tok/s` (`95.2%`)** | **`8,043 tok/s` SSE / `8,351 tok/s` batched (`83.2%`)** | **`43.0%` / `39.9%` / `38.8%`** |
 
 ---
 
@@ -111,12 +112,14 @@ Pallas per-channel INT8 unpack + native XLA **1,836-TOPS INT8 MXU** `dot_general
 |---|---|---:|---:|---:|---:|
 | `{"spec_k": 0}` | Baseline | **`77.52 tok/s`** | **`12.90 ms`** | `1.00` | `1.00×` |
 | `{"spec_k": 4}` | Prose | **`214.30 tok/s`** | `15.26 ms` | `3.24` | `2.76×` |
-| `{"spec_k": 15}` (DFlash2) | **Prose** | **`216.5–238.5 tok/s`** | **`15.26–15.49 ms`** | `3.29–3.66` | **`2.79–3.08×`** |
-| `{"spec_k": 15}` (DFlash2) | **Code** | **`459.2–471.7 tok/s`** | **`15.31–15.56 ms`** | `6.94–7.25` | **`5.92–6.08×`** |
-| `{"spec_k": 15}` (DFlash2) | **Counting** | **`1,025.2 tok/s`** | **`15.21 ms`** | **`15.15`** | **`13.22×`** |
-| `{"spec_k": 15, "tree_dflash2": true, "tree_size": 16}` | Prose / Code / Counting | `75.6 / 214.4 / 311.0 tok/s` | `27.74 ms` | `2.09 / 5.88 / 8.77` | Experimental* |
+| `{"spec_k": 15}` (DFlash2) | **Prose** (`benchmark-vllm.mjs`) | **`239.7 tok/s`** | **`15.20 ms`** | `3.62` | **`3.09×`** |
+| `{"spec_k": 15}` (DFlash2) | **Code** (`benchmark-vllm.mjs`) | **`372.4–471.7 tok/s`** | **`15.23 ms`** | `5.62–7.25` | **`4.81–6.08×`** |
+| `{"spec_k": 15}` (DFlash2) | **Counting** (`benchmark-vllm.mjs`) | **`1,031.0 tok/s`** | **`15.12 ms`** | **`15.15`** | **`13.30×`** |
+| `{"tree_dflash2": true, "tree_size": 32}` | **Code** (`benchmark-vllm.mjs`) | **`543.9 tok/s`** | **`15.55 ms`** | **`8.33`** | **`7.02×` (`+46%` vs `lin15`)** |
+| `{"tree_dflash2": true, "tree_size": 32}` | **Counting** (`benchmark-vllm.mjs`) | **`1,004.8 tok/s`** | **`15.52 ms`** | **`15.15`** | **`12.96×`** |
+| `{"tree_dflash2": true, "tree_size": 32}` | **Suite B (Raft prose / Story / LRU code / Counting, 256 tok)** | **`231.4 / 167.7 / 304.8 / 909.3 tok/s`** | **`15.49–15.58 ms`** | **`3.59 / 2.60 / 4.72 / 14.17`** | **`+36% / +21% / +31% / +3%` vs `lin15`** |
 
-*\*Tree-DFlash2 Note*: Compiled Tree-DFlash2 works end-to-end with zero restarts, but on TPU v6e-1 the 4-pass zero-pollution attention (`CACHE_ONLY` RPA + local ancestor-masked attention + FP32 LSE merge + `kv_update_only` writeback & 52L KV compaction) adds `+12.5 ms/step` over single-pass linear RPA, and `T=16` reduces max tree depth from 15 to 8–9. Linear DFlash2 (`spec_k=15` for `c=1..2`, `spec_k=4` for `c=4..32`) is therefore the default.
+*Tree-DFlash2 Note*: Replacing the earlier 4-pass attention (`27.74 ms/step`) with single-pass Pallas `rpa_tree_kernel` (1 KB SMEM `uint32` ancestor bitmask), strictly spine-preserving `T=32` trees, and donated in-place `pallas::tree_kv_compact_5d` (`2.61 ms -> 0.50 ms`) slashed `tree32` step time to **`15.52–15.56 ms/step`** — only **`+0.33 ms`** over linear `lin15` (`15.19 ms/step`). Launch with `NUM_SPEC_TOKENS=31 VLLM_TPU_TREE_SIZE=32` to toggle `spec_k=0`, `spec_k=15`, and `tree_dflash2=true` (`T=32`) dynamically on the same live server.
 
 ### 4B. Multi-Concurrency Scaling (`c = 1 → 128`, 256 output tokens/request)
 

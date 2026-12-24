@@ -65,8 +65,15 @@ With `vocab_size = 202,048` and `hidden_size = 6,656`, BF16 `embed_tokens` + `lm
 - `embed_tokens`: pads `[202048, 26] -> [202048, 128]` scales once at load time, gathers only active token rows `[T, 3328]`, and dequantizes on-the-fly in XLA.
 - `lm_head`: padded once at load to 4096-aligned `204,800` and runs directly through the Pallas W4A8 kernel.
 
-### Decode SWA Attention Block Cap (`ragged_paged_attention/v3/kernel.py`)
-In upstream TorchTPU RPA, the `min_bkv_sz_to_peak` heuristic sized BF16 SWA decode tiles to `bkv_sz = bkv_csz = 16,384` — wasting `8.11 ms/step` at `c=32` computing masked-out 16K-wide tiles across the 39 SWA-2048 layers. Capping TPU v5/v6 decode to `bkv_sz = bkv_csz = min(min_bkv_sz_to_peak, max_kv, 512)` cut 39-layer SWA attention **8.05×** at `c=32` (`8.11 ms → 1.01 ms`) and **3.0×** at `c=1` (`0.36 ms → 0.12 ms`), lifting `c=32` throughput from `1,553` to **`2,340 tok/s` (`92.1%` per-stream retention)** and `c=128` to **`6,335 tok/s`**.
+### Fused `gate_up + SiLU*up` (`fractional_q4_matmul_w4a8_swiglu`) & 3D FP32 `qk_norm + RoPE`
+- At load time (`VLLM_TPU_FQ4_FUSED_SWIGLU=1`), target `gate_up_proj` weights, scales, and zero-points are tile-paired (`SWIGLU_PAIR_HALF_BN = 768`) so each K-group executes ONE `bitcast(int4)->int8 + dot_general` and evaluates `SiLU(gate) * up` in FP32 VREGs before writing half as many output bytes (`cos = 0.999993`). On `M >= 4096` prefill, `_pallas_unpack_perchannel_int8_swiglu` deinterleaves `w_gate_i8` / `w_up_i8` directly in VMEM (`-57.8 ms` across 52 layers at `M=8192`, `61.7%–64.0%` per-op INT8 MFU).
+- `MuseGlimmerAttention` runs a zero-buffer 3D FP32 `qk_norm + NEOX RoPE + scalar Q scale` across all 34 `(Q+K)` heads (`as_strided_cnt = 0`), eliminating 2D reshapes and per-layer scale buffer copies.
+- `o_proj` (`G=16, N=6656`) uses `bn=1664` (`4` double-buffered N-tiles, cutting `o_proj` from `15.6 µs -> 13.6 µs` at `M=8`), and `qkvg` uses `bn=2176` at `M <= 128`.
+
+### Hybrid Compile-Time RPA Dispatch & Decode `bkv_sz = 512` Cap
+- Both `rpa_v3` and `batched_rpa` share the exact same 5D `NHD` (`HEAD_ALONG_SUBLANE`) KV cache layout at `page_size = 128`.
+- `_pallas_rpa_kernel_default` dispatches at XLA compile time (`VLLM_TPU_HYBRID_BATCHED_RPA=1`): small decode/spec buckets (`M <= 32`) stay on `rpa_v3` (`0.14 ms/step` total across 52L at `c=1`), while medium/large batches (`M >= 64`: `c=64/128` decode and `4K/8K/16K` prefill) dispatch to `batched_rpa`.
+- In `batched_rpa/wrapper.py`, capping TPU v6e (`generation == 6`) decode `decode_max_bkv_sz = 512` (`VLLM_TPU_BATCHED_RPA_DECODE_MAX_BKV_SZ=512`) eliminates 5–16× wasted masked MXU work from uncapped `bkv_sz = 2560` (BF16 SWA) / `4096` (INT8 Global), cutting `c=128` decode attention **1.67×+** and pushing `c=128` throughput from `6,335 tok/s` to **`8,043 tok/s` streaming (`benchmark-vllm.mjs`) / `8,351 tok/s` pure batched decode (`15.33 ms/step`, 83.2% per-stream retention!)** while lifting cold prefill to **`43.0%` (4K) / `39.9%` (8K) / `38.8%` (16K) INT8 MFU**.
 
 ### Vision Encoder Mixed PTQ Support
 `VllmFractionalQ4VisionLinearMethod` handles all 3 tensor schemes inside the 1.8B ViT-G/14 tower (`int4_affine gs=32` on `q/k/o/fc1`, `int8_symmetric gs=32` on `v/fc2`, and stacked `qkv_proj`), dequantizing to BF16 once at load time (`~1.1 GB` HBM).

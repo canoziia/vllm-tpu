@@ -18,11 +18,12 @@ Exact pinned upstream and patched commit SHAs live in [`manifests/vllm.env`](man
 
 | Metric | TPU v6e-1 Spec / Floor | Live Measured Result |
 |---|---|---|
-| **Cold Prefill INT8 MFU** (1,836 TOPS) | `1,836 TOPS` INT8 MXU | **`39.7%` (4K, `13,765 tok/s`) / `37.4%` (8K, `12,940 tok/s`) / `35.7%` (16K, `12,362 tok/s`)** |
-| **Single-Stream Decode (`c=1, spec_k=0`)** | `1,600 GB/s` nominal (`1,364 GB/s` = `10.02 ms` measured 24L zero-compute DMA floor) | **`77.52 tok/s` (`12.90 ms/step`)** — 20% faster than TrillEngine (`64.7 tok/s`) |
-| **Single-Stream Speculative (`c=1, spec_k=15`)** | 5L DFlash2 drafter (`+2.3 ms/step`) | **`216.5–238.5 tok/s` prose / `459–472 tok/s` code / `1,025 tok/s` counting** |
-| **Multi-Concurrency (`spec_k=0`)** | `32 GiB` HBM, `MAX_NUM_SEQS=64/128` | **`2,340 tok/s` (`c=32`, 92.1% ret.) / `4,288 tok/s` (`c=64`, 82.0%) / `6,335 tok/s` (`c=128`, 64%)** |
-| **Host-RAM KV Offload (`11.2K` tok)** | 16 GiB Raiden Host-RAM pool | **`77.8 ms`** post-reset restore vs `933.3 ms` fast cold prefill (**`12.0×`**; `44.2 ms` HBM = **`21.1×`**) |
+| **Cold Prefill INT8 MFU** (1,836 TOPS) | `1,836 TOPS` INT8 MXU | **`43.0%` (4K, `15,270 tok/s`) / `39.9%` (8K, `14,005 tok/s`) / `38.8%` (16K, `13,351 tok/s`)** |
+| **Single-Stream Decode (`c=1, spec_k=0`)** | `1,600 GB/s` nominal (`1,364 GB/s` = `10.02 ms` measured 24L zero-compute DMA floor) | **`77.5–78.4 tok/s` (`12.76–12.90 ms/step`)** — 20%+ faster than TrillEngine (`64.7 tok/s`) |
+| **Single-Stream Linear Spec (`c=1, spec_k=15`)** | 5L DFlash2 drafter (`+2.3 ms/step`) | **`239.7 tok/s` prose / `372–472 tok/s` code / `1,031 tok/s` counting** (`15.12–15.23 ms/step`) |
+| **Single-Stream Tree-DFlash2 (`c=1, T=32`)** | Single-pass Pallas tree RPA + donated `0.50 ms` KV compact (`+0.33 ms` vs `lin15`) | **`543.9 tok/s` code (`+46%` vs `lin15`) / `231.4 tok/s` Raft prose (`+36%` vs `lin15`) / `1,005 tok/s` counting** (`15.52 ms/step`) |
+| **Multi-Concurrency (`spec_k=0`)** | `32 GiB` HBM, hybrid `batched_rpa` (`bkv=512`), `MAX_NUM_SEQS=128` | **`2,388 tok/s` (`c=32`, 95% ret.) / `4,582 tok/s` (`c=64`, 91% ret.) / `8,043–8,351 tok/s` (`c=128`, `15.33 ms/step`, 83% ret.)** |
+| **Host-RAM KV Offload (`11.2K` / `4K` tok)** | 16 GiB Raiden Host-RAM pool | **`77.8 ms`** (`11.2K`, **`12.0×`**) / **`26.7 ms`** (`4K`, **`10.7×`**) |
 
 ## Key Features
 

@@ -27,14 +27,14 @@ Implementation across the stack:
 3. **Edge-Softmax Confidence Extraction**:
    - `selector_walk_with_confidence` returns per-step transition probabilities directly from the already-computed `edges [R, 15, 16, 16]` tensor, enabling `AdaptiveVerificationManager` for DFlash2 at zero extra cost.
 
-## 3. Tree-DFlash2 Architecture on TPU
+## 3. Single-Pass Pallas Tree-DFlash2 (`T=32`) on TPU
 
-Standard DFlash2 already computes all `16 × 16` candidate transition edges `edges [R, 15, 16, 16]` per step, then walks only a single linear chain of 15 tokens. On TPU v6e-1, verifying 16–32 tokens costs nearly the same `~10 ms` as 1 token (HBM-bandwidth-bound up to `M ≈ 304`).
+Standard DFlash2 already computes all `16 × 16` candidate transition edges `edges [R, 15, 16, 16]` per step, then walks only a single linear chain of 15 tokens. On TPU v6e-1, verifying 32 tree nodes costs only `+0.33 ms/step` more than verifying 16 linear tokens (`15.52 ms` vs `15.19 ms`).
 
-`vllm_torchtpu/spec_decode/tree_dflash2.py` + `attention.py` implement:
-1. **`build_dflash2_tree`**: TPU-traceable beam expansion over `edges`, selecting the `T` highest cumulative log-probability tree nodes (root 0 = anchor, `parent_idx[j] < j`, transitive `ancestor_mask [R, T, T]`).
-2. **Zero-Pollution Target Attention (`_run_tree_dflash2_forward`)**:
-   - Prefix KV attention via `batched_rpa` (`AttentionScope.CACHE_ONLY, return_lse=True`) → `(out_prefix, lse_prefix)` without writing sibling KV garbage into the cache.
-   - Local tree attention via `tree_masked_local_attention` with `ancestor_mask` → `(out_tree, lse_tree)`.
-   - Exact LSE combination via `cp_attention.merge_attn_results`.
-3. **Lossless Greedy Verification (`verify_dflash2_tree_greedy`)**: walks from root 0 along matching child nodes until the first mismatch, emitting all matched tokens plus the target's bonus token — bit-for-bit identical to `spec_k=0` greedy decoding.
+`vllm_torchtpu/spec_decode/tree_dflash2.py` + `ragged_paged_attention/v3/kernel.py` + `attention.py` + `tpu_runner.py` implement:
+1. **Strictly Spine-Preserving `T=32` Tree (`build_dflash2_tree`)**: slot `0` is the root anchor, slots `1..15` strictly preserve the full 15-token greedy linear chain, and slots `16..31` add `(4, 6, 4, 2)` highest log-probability shallow branches at depths 1–4, packed into a `uint32[max_num_seqs * 32]` SMEM ancestor bitmask (`pack_tree_ancestor_bits`).
+2. **Single-Pass Tree-Masked Pallas RPA (`pallas::rpa_tree_kernel`)**: reads the 1 KB `tree_ancestor_bits` + `tree_depths` directly from TPU SMEM inside `RpaCase.MIXED`, replacing the causal mask with `(k < kv_q_gap) | ((bits[q_local] >> k_local) & 1)` and writing tree KV in a single pass (zero extra passes, bit-exact `max_err = 0.000000`).
+3. **100% On-Device Tree Verification & Donated In-Place 52L KV Compaction (`_verify_and_compact_tree_compiled`)**:
+   - `verify_dflash2_tree_greedy_device` walks from root 0 on TPU with zero CPU/D2H synchronization, preserving async pipelining.
+   - `pallas::tree_kv_compact_5d` (`donate_argnums=(0,)`) compacts all 52 target 5D KV caches in place in **`0.50 ms`** (down from `2.61 ms` without buffer donation), plus `compact_tree_aux_hidden` for DFlash2 context-KV updates.
+   - Live result on TPU v6e-1: **`15.52–15.56 ms/step`**, delivering **`543.9 tok/s` (`+46%` over `lin15`)** on `benchmark-vllm.mjs --mode code` and **`+21%` to `+36%`** over `lin15` across Raft prose, story, and LRU code.
