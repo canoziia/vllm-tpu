@@ -30,16 +30,16 @@ Key environment variables supported by [`launch.sh`](launch.sh):
 | `MODEL_PATH` | `meta-models/Muse-Glimmer-1.5-30B-INT4` | Target model HF ID or local path |
 | `DRAFT_MODEL_PATH` | `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant` | DFlash2 drafter HF ID or local path |
 | `KV_CACHE_DTYPE` | `int4_swa_bf16` | Hybrid 13 Global Asymmetric INT4 (`3.45 KiB/tok`) + 39 SWA BF16 (`int8_swa_bf16` also supported) |
-| `VLLM_TPU_OFFLOAD_VISION` | `1` | Offloads 1.8B ViT-G/14 + adapter + projection (`1.54 GiB`) to CPU RAM (`0 B` permanent HBM), streaming layer-by-layer on demand |
+| `VLLM_TPU_OFFLOAD_VISION` | `1` | Offloads 1.8B ViT-G/14 + adapter + projection (`3.66 GiB` BF16 / `1.54 GiB` ckpt) to CPU RAM (`0 B` permanent HBM), with static TPU token buckets `(256..8192)` + zero-D2H double-buffered H2D streaming |
 | `VLLM_KV_CACHE_LAYOUT` | `NHD` | Exact 5D packed layout for `n_kv=2, hd=128` + `tp=1` draft compat |
 | `VLLM_TPU_INT8_KV_SCALES_PATH` | `models/muse-glimmer-1.5/int8_kv_scales.json` | Calibrated per-layer static INT8 K/V scales (used when `KV_CACHE_DTYPE=int8_swa_bf16`) |
 | `VLLM_TPU_DECOUPLED_SWA_POOL` | `1` | Decouples Global INT4 (`3.45 KiB/tok`) and bounded SWA-2048 into independent `BlockPool`s (zero padding layers) |
-| `VLLM_TPU_SWA_POOL_BLOCKS` | `384` | Bounded SWA-2048 block pool size (`2.76 GiB` for 44 SWA layers; remaining `8.86 GiB` dedicated to Global INT4 = **`2,689,792 tokens`**) |
+| `VLLM_TPU_SWA_POOL_BLOCKS` | `384` | Bounded SWA-2048 block pool size (`2.76 GiB` for 44 SWA layers; remaining `7.93 GiB` at `util=0.85` dedicated to Global INT4 = **`2,405,248 tokens`**) |
 | `VLLM_TPU_SPEC_MAX_CONCURRENCY` | `4` | Auto-disables DFlash2 above `c=4` (`draft_step_hbm_reserve=0.14 GiB`, zero-regression `c=128` decode) |
 | `NUM_SPEC_TOKENS` | `31` | Enables both linear `spec_k=15` and `T=32` Tree-DFlash2 zero-restart on the same live server |
-| `MAX_MODEL_LEN` | `131072` | Full 128K context supported directly in HBM (**`20.5×`** Global concurrency) |
+| `MAX_MODEL_LEN` | `131072` | Full 128K context supported directly in HBM (**`18.4×`** Global concurrency) |
 | `MAX_NUM_SEQS` | `128` | Single unified server for `c=1..4` DFlash2/Tree-DFlash2 and `c=8..128` high-concurrency decode |
-| `GPU_MEMORY_UTILIZATION` | `0.88` | HBM allocation fraction (`11.62 GiB` KV = `21,014` Global INT4 blocks [`2,689,792 tok`] + `384` SWA blocks + `3.75 GiB` headroom) |
+| `GPU_MEMORY_UTILIZATION` | `0.85` | HBM allocation fraction (`10.69 GiB` KV = `18,791` Global INT4 blocks [`2,405,248 tok`] + `384` SWA blocks + `4.68 GiB` cap headroom) |
 | `VLLM_TPU_TREE_DFLASH2` | `0` | Global default for Tree-DFlash2 (overridable per request via `vllm_xargs`) |
 | `VLLM_TPU_FQ4_EXACT_PREFILL` | `0` | Force exact per-group Pallas W4A8 on `M >= 4096` prefill instead of the per-channel INT8 MXU path |
 | `VLLM_TPU_FQ4_W4A16` | `0` | Force target linears to W4A16 for A/B debugging against W4A8 |
