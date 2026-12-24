@@ -32,10 +32,12 @@ Key environment variables supported by [`launch.sh`](launch.sh):
 | `KV_CACHE_DTYPE` | `int8_swa_bf16` | Hybrid 13 Global INT8 + 39 SWA BF16 (`auto` for pure BF16) |
 | `VLLM_KV_CACHE_LAYOUT` | `NHD` | Exact 2.0× INT8 KV packing for `n_kv=2, hd=128` + `tp=1` draft compat |
 | `VLLM_TPU_INT8_KV_SCALES_PATH` | `models/muse-glimmer-1.5/int8_kv_scales.json` | Calibrated per-layer static INT8 K/V scales |
+| `VLLM_TPU_DECOUPLED_SWA_POOL` | `1` | Decouples Global INT8 (`6.5 KiB/tok`) and bounded SWA-2048 into independent `BlockPool`s (zero padding layers) |
+| `VLLM_TPU_SWA_POOL_BLOCKS` | `224` | Bounded SWA-2048 block pool size (`1.61 GiB` for 44 SWA layers; remaining `4.32 GiB` dedicated to Global INT8 = `696,960 tokens`) |
 | `NUM_SPEC_TOKENS` | `15` (`31` for `T=32` Tree-DFlash2) | Max DFlash2 block draft length (`block_size=16`, or `31` for `T=32` tree verification) |
-| `MAX_MODEL_LEN` | `131072` | Full 128K context supported directly in HBM via HMA SWA eviction (`1.24×` concurrency) |
+| `MAX_MODEL_LEN` | `131072` | Full 128K context supported directly in HBM (`5.32×` Global concurrency) |
 | `MAX_NUM_SEQS` | `64` (`ENABLE_DFLASH2=1`) / `128` (`ENABLE_DFLASH2=0`) | Auto-selected to fit 131K context + multimodal inside 31.25 GiB HBM |
-| `GPU_MEMORY_UTILIZATION` | `0.88` | HBM allocation fraction (`5.93 GiB` exact physical HMA KV = `1,984 blocks` / `162,123 tokens` w/ DFlash2 `MAX_NUM_SEQS=64`) |
+| `GPU_MEMORY_UTILIZATION` | `0.88` | HBM allocation fraction (`5.93 GiB` KV = `5,445` Global INT8 blocks [`696,960 tok`] + `224` SWA blocks) |
 | `VLLM_TPU_TREE_DFLASH2` | `0` | Global default for Tree-DFlash2 (overridable per request via `vllm_xargs`) |
 | `VLLM_TPU_FQ4_EXACT_PREFILL` | `0` | Force exact per-group Pallas W4A8 on `M >= 4096` prefill instead of the per-channel INT8 MXU path |
 | `VLLM_TPU_FQ4_W4A16` | `0` | Force target linears to W4A16 for A/B debugging against W4A8 |

@@ -23,7 +23,7 @@ Exact pinned upstream and patched commit SHAs live in [`manifests/vllm.env`](man
 | **Single-Stream Linear Spec (`c=1, spec_k=15`)** | 5L DFlash2 drafter (`+2.3 ms/step`) | **`239.7 tok/s` prose / `372–472 tok/s` code / `1,031 tok/s` counting** (`15.12–15.23 ms/step`) |
 | **Single-Stream Tree-DFlash2 (`c=1, T=32`)** | Single-pass Pallas tree RPA + donated `0.50 ms` KV compact (`+0.33 ms` vs `lin15`) | **`543.9 tok/s` code (`+46%` vs `lin15`) / `231.4 tok/s` Raft prose (`+36%` vs `lin15`) / `1,005 tok/s` counting** (`15.52 ms/step`) |
 | **Multi-Concurrency (`spec_k=0`)** | `32 GiB` HBM, hybrid `batched_rpa` (`bkv=512`), `MAX_NUM_SEQS=128` | **`2,388 tok/s` (`c=32`, 95% ret.) / `4,582 tok/s` (`c=64`, 91% ret.) / `8,043–8,351 tok/s` (`c=128`, `15.33 ms/step`, 83% ret.)** |
-| **HBM KV Cache (HMA + `int8_swa_bf16`)** | `5.93 GiB` HBM (`3.0625 MiB/block`, 13L Global INT8 + 39L SWA-1024 + 5L DFlash2 SWA-2048) | **`162,123 tokens` (`1,984 blocks`, `1.24×` @ 131K)**; `78K` prompt uses only **`32.8%`** KV (~`245K` single-stream) |
+| **HBM KV Cache (Decoupled HMA + `int8_swa_bf16`)** | `5.93 GiB` HBM (`4.32 GiB` Global INT8 @ **`6,656 B/tok` = `6.50 KiB/tok`** + `1.61 GiB` SWA-2048) | **`696,960 Global tokens` (`5,445 blocks`, `5.32×` @ 131K)**; `120K` prompt uses `17%` KV, `320K` 4-way runs cleanly |
 
 ## Key Features
 
@@ -35,9 +35,9 @@ Exact pinned upstream and patched commit SHAs live in [`manifests/vllm.env`](man
 - **Fused Single-Graph `@support_torch_compile` + Decode RPA `bkv_sz=512` Cap**:
   - All 52 Muse Glimmer layers compile into one AOT-cached XLA module (`subgraph_0`) across 11 buckets (`[8..8192]`), boosting single-stream decode from `8.6 tok/s` eager to **`77.5 tok/s` (`12.90 ms/step`)**.
   - Capping TPU v5/v6 decode RPA to `bkv_sz = 512` cut 39-layer SWA attention **8.05×** at `c=32` (`8.11 → 1.01 ms`) and **3.0×** at `c=1` (`0.36 → 0.12 ms`), lifting multi-concurrency throughput to **`2,340 tok/s` (`c=32`)**, **`4,288 tok/s` (`c=64`)**, and **`6,335 tok/s` (`c=128`)**.
-- **Hybrid Mixed-Precision KV Cache + Exact HMA Budgeting (`--kv-cache-dtype int8_swa_bf16`)**:
-  - **13 Global NoPE layers** (`3, 7, ..., 51`) stored in calibrated static **INT8** (`512 B/tok/layer` = **`6.5 KiB/tok` total** in `NHD` layout with `kv_packing=4` for `num_kv_heads=2, head_dim=128` — exact 2.0× compression, `rel_l2 = 0.0043` prefill / `0.0049` decode).
-  - **39 Target SWA-1024 layers + 5 DFlash2 SWA-2048 layers** kept in **BF16** with **Hybrid KV Cache Manager (HMA)** active: old blocks outside the sliding windows are evicted automatically, and exact per-position native HMA budgeting (`3,211,264 B/block` vs `9,371,648 B` padded) unlocks **`162,123 tokens` (`1,984 blocks`, `1.24×` @ 131K)** inside `5.93 GiB` HBM alone (`78K` prompt uses only `32.8%` KV).
+- **Decoupled Per-Group HMA + Hybrid Mixed-Precision KV Cache (`--kv-cache-dtype int8_swa_bf16`)**:
+  - **Group 0 — 13 Global NoPE layers** (`3, 7, ..., 51`): calibrated static **INT8** (`512 B/tok/layer` = **`6,656 B/tok` = `6.50 KiB/tok`** total in `NHD` layout, exact 2.0× compression, `rel_l2 = 0.0043` prefill / `0.0049` decode) with its own independent `BlockPool` (`5,445 blocks = 696,960 tokens` inside `4.32 GiB` HBM, `5.32×` concurrency at `131,072` tokens).
+  - **Group 1 — 44 SWA-2048 layers** (39 Target + 5 DFlash2, **BF16**): independent bounded `BlockPool` (`224 blocks = 1.61 GiB`, zero padding layers), completely decoupling fixed-window SWA memory from Global long-context capacity (`120K` prompt uses only `~17%` Global KV; `c=64` runs with `0` waiting and `2.4%` KV usage; `4×80K = 320K` unique prompts complete in `31.6s` at `10,134 tok/s`).
   - Native TPU Raiden Host-RAM offload was removed because it disabled HMA (forcing all 44 SWA layers to retain full history) without providing sparse-indexer active attention. Upstream LMCache (`LMCacheConnectorV1` / `LMCacheMPConnector`) currently hardcodes CUDA devices/events and does not support TPU yet (tracked in `LMCache/LMCache#1253`).
 - **Operator-Level MFU Profiling, Benchmarks & Monitoring**:
   - Kernel microbenchmark & autotuner: [`models/muse-glimmer-1.5/scripts/bench_w4a8_kernel.py`](models/muse-glimmer-1.5/scripts/bench_w4a8_kernel.py)

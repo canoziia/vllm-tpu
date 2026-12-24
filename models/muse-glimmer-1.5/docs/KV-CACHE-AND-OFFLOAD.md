@@ -31,17 +31,19 @@ And `NHD` remains 100% compatible with `tp=1` DFlash2 drafter kernels and `kv_up
 | Pure BF16 (`auto`) | 13L BF16 | `13,312 B/tok` | ~967K tokens |
 | Hybrid `int8_swa_bf16` | **13L INT8** | **`6,656 B/tok`** | **~1.93M tokens (2.0×)** |
 
-## 2. Exact Per-Position Native HMA Budgeting & Why Raiden Host Offload Was Removed
+## 2. Decoupled Per-Group HMA Pools (`6.50 KiB/tok` Global INT8) & Why Raiden Host Offload Was Removed
 
-Under vLLM's Hybrid KV Cache Manager (HMA), the 57 attention layers partition into 5 groups (`group_size = 13`: 1 Global INT8 group of 13 layers + 4 interleaved SWA+DFlash2 groups of 11 layers). Because `vllm-torchtpu` overlays identical `(shape, dtype)` tensors across disjoint KV groups at each layer position:
-- Positions `0..8` (9 pos): `Global INT8 (64 KiB) + SWA BF16 (128 KiB)` = `192 KiB`
-- Position `9` (1 pos): `Global INT8 (64 KiB) + SWA BF16 (128 KiB) + DFlash2 BF16 (512 KiB)` = `704 KiB`
-- Position `10` (1 pos): `Global INT8 (64 KiB) + DFlash2 BF16 (512 KiB)` = `576 KiB`
-- Positions `11..12` (2 pos): `Global INT8 (64 KiB)` = `64 KiB`
-- **Exact physical HBM per 128-token block = `3,211,264 B` (`3.0625 MiB`)** vs `9,371,648 B` (`8.94 MiB`) naive uniform-region padding (`2.92×` recovery!).
+In vLLM's stock unified HMA pool, all attention groups share a single `BlockPool` of `N` blocks, forcing bounded sliding-window tensors (39 target SWA + 5 DFlash2 SWA) to allocate `N` blocks on their leading dimension alongside the 13 Global INT8 layers (`24.5 KiB/tok` per block — `3.77×` over the `6.50 KiB/tok` Global floor).
+
+With `VLLM_TPU_DECOUPLED_SWA_POOL=1` (implemented across `vllm/v1/core/{kv_cache_planning,kv_cache_coordinator,kv_cache_manager,kv_cache_utils}.py` and `vllm_torchtpu/runner/kv_cache_manager.py`), each distinct attention bucket receives its own independent `BlockPool` and tensor leading dimension (**zero padding layers, only 2 KV groups**):
+- **Group 0 (13 Global INT8 layers)**: `851,968 B / 128-tok block` = **`6,656 B/tok` (`6.50 KiB/tok`)** — receives all remaining HBM (`4.32 GiB` → **`5,445 blocks = 696,960 tokens`**, `5.32×` concurrency at `131,072` tokens).
+- **Group 1 (39 Target SWA-2048 + 5 DFlash2 SWA-2048 BF16 layers)**: fixed bounded pool (`VLLM_TPU_SWA_POOL_BLOCKS=224`, `1.61 GiB` HBM — supports `13` concurrent `128K` decodes or `64` concurrent short requests with zero waiting).
 
 Live on TPU v6e-1 (`GPU_MEMORY_UTILIZATION=0.88`, `5.93 GiB` HBM KV budget, `NUM_SPEC_TOKENS=31`):
-- **HBM KV Capacity**: **`1,984 blocks = 162,123 tokens`** (`1.24×` concurrency at `131,072` context; `~245K` single-stream tokens — **4.52×** larger than the prior `35,840`-token Raiden non-HMA setup).
-- **78,067-token prompt verification**: ran cleanly in `8.00s` using only **`32.8%`** of HBM KV (`610` Global INT8 blocks + `~41` fixed SWA/DFlash2 window blocks).
+- **Global INT8 HBM KV Capacity**: **`5,445 blocks = 696,960 tokens`** (`6,656 B/tok` marginal; **19.4×** larger than the original `35,840`-token Raiden non-HMA setup and **4.3×** larger than unified-pool HMA).
+- **`120,167`-token prompt**: completed in `14.43s`, using only `~17%` of Global KV.
+- **`4 × 80K = 320,656` simultaneous unique tokens**: completed in `31.64s` (`10,134 tok/s` prefill, peak `24.2%` Global KV usage, zero OOM / zero preemption).
+- **`c=64` burst (`spec_k=0`)**: all `64` requests ran simultaneously (`Waiting: 0`, `2.4%` Global KV usage).
+- **`Tree-DFlash2 (T=32)`**: runs cleanly across `kv_groups=2 (layers=(13, 39))` (`259.8 tok/s` on LRU code).
 
-**Why Host-RAM Raiden Offload was removed**: unlike DeepSeek-V4.1-Flash's sparse-indexer active Host-RAM attention on `vllm-sm80`, `TPURaidenOffloadingConnector` is purely an L2 prefix cache that forced `--disable-hybrid-kv-cache-manager`, disabling SWA eviction across all 44 SWA layers and cutting HBM KV capacity by `4.5×–6×`. For external L2 prefix caching, upstream **LMCache** (`LMCacheConnectorV1` / `LMCacheMPConnector`) currently hardcodes `torch.device("cuda:...")` and `torch.cuda.Event` (TPU support is tracked upstream in `LMCache/LMCache#1253`).
+**Why Host-RAM Raiden Offload was removed**: unlike DeepSeek-V4.1-Flash's sparse-indexer active Host-RAM attention on `vllm-sm80`, `TPURaidenOffloadingConnector` is purely an L2 prefix cache that forced `--disable-hybrid-kv-cache-manager`, disabling SWA eviction across all 44 SWA layers. For external L2 prefix caching, upstream **LMCache** (`LMCacheConnectorV1` / `LMCacheMPConnector`) currently hardcodes `torch.device("cuda:...")` and `torch.cuda.Event` (TPU support is tracked upstream in `LMCache/LMCache#1253`).
