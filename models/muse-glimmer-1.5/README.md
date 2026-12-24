@@ -12,8 +12,8 @@ Production serving bundle for **Meta Muse Glimmer 1.5 30B INT4** (`meta-models/M
 | Attention Heads | 32 Q / 2 KV (`head_dim=128`, GQA 16:1) | 32 Q / 8 KV (`head_dim=128`, GQA 4:1) |
 | Vocabulary | `202,048` (untied `lm_head`) | Shared with target (zero-copy) |
 | Quantization | `fractional_q4` (`uint4`, `gs=256`) → **W4A8 INT8 MXU** | `fractional_q4` (`uint4`, `gs=256`) → **W4A16** |
-| KV Cache | `int8_swa_bf16` (13 Global INT8 + 39 SWA BF16) | BF16 (5 SWA-2048 layers) |
-| HBM Weight Footprint | ~14.4 GB (text + packed embed/lm_head; ~15.5 GB w/ ViT) | ~1.75 GB |
+| KV Cache | `int4_swa_bf16` (13 Global Asymmetric INT4 + 39 SWA BF16) | BF16 (5 SWA-2048 layers) |
+| HBM Weight Footprint | ~15.73 GiB total (text + packed embed/lm_head + DFlash2; **1.54 GiB ViT CPU-offloaded**) | ~1.75 GiB (included) |
 
 ## Configuration
 
@@ -29,15 +29,17 @@ Key environment variables supported by [`launch.sh`](launch.sh):
 |---|---|---|
 | `MODEL_PATH` | `meta-models/Muse-Glimmer-1.5-30B-INT4` | Target model HF ID or local path |
 | `DRAFT_MODEL_PATH` | `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant` | DFlash2 drafter HF ID or local path |
-| `KV_CACHE_DTYPE` | `int8_swa_bf16` | Hybrid 13 Global INT8 + 39 SWA BF16 (`auto` for pure BF16) |
-| `VLLM_KV_CACHE_LAYOUT` | `NHD` | Exact 2.0× INT8 KV packing for `n_kv=2, hd=128` + `tp=1` draft compat |
-| `VLLM_TPU_INT8_KV_SCALES_PATH` | `models/muse-glimmer-1.5/int8_kv_scales.json` | Calibrated per-layer static INT8 K/V scales |
-| `VLLM_TPU_DECOUPLED_SWA_POOL` | `1` | Decouples Global INT8 (`6.5 KiB/tok`) and bounded SWA-2048 into independent `BlockPool`s (zero padding layers) |
-| `VLLM_TPU_SWA_POOL_BLOCKS` | `224` | Bounded SWA-2048 block pool size (`1.61 GiB` for 44 SWA layers; remaining `4.32 GiB` dedicated to Global INT8 = `696,960 tokens`) |
-| `NUM_SPEC_TOKENS` | `15` (`31` for `T=32` Tree-DFlash2) | Max DFlash2 block draft length (`block_size=16`, or `31` for `T=32` tree verification) |
-| `MAX_MODEL_LEN` | `131072` | Full 128K context supported directly in HBM (`5.32×` Global concurrency) |
-| `MAX_NUM_SEQS` | `64` (`ENABLE_DFLASH2=1`) / `128` (`ENABLE_DFLASH2=0`) | Auto-selected to fit 131K context + multimodal inside 31.25 GiB HBM |
-| `GPU_MEMORY_UTILIZATION` | `0.88` | HBM allocation fraction (`5.93 GiB` KV = `5,445` Global INT8 blocks [`696,960 tok`] + `224` SWA blocks) |
+| `KV_CACHE_DTYPE` | `int4_swa_bf16` | Hybrid 13 Global Asymmetric INT4 (`3.45 KiB/tok`) + 39 SWA BF16 (`int8_swa_bf16` also supported) |
+| `VLLM_TPU_OFFLOAD_VISION` | `1` | Offloads 1.8B ViT-G/14 + adapter + projection (`1.54 GiB`) to CPU RAM (`0 B` permanent HBM), streaming layer-by-layer on demand |
+| `VLLM_KV_CACHE_LAYOUT` | `NHD` | Exact 5D packed layout for `n_kv=2, hd=128` + `tp=1` draft compat |
+| `VLLM_TPU_INT8_KV_SCALES_PATH` | `models/muse-glimmer-1.5/int8_kv_scales.json` | Calibrated per-layer static INT8 K/V scales (used when `KV_CACHE_DTYPE=int8_swa_bf16`) |
+| `VLLM_TPU_DECOUPLED_SWA_POOL` | `1` | Decouples Global INT4 (`3.45 KiB/tok`) and bounded SWA-2048 into independent `BlockPool`s (zero padding layers) |
+| `VLLM_TPU_SWA_POOL_BLOCKS` | `384` | Bounded SWA-2048 block pool size (`2.76 GiB` for 44 SWA layers; remaining `8.86 GiB` dedicated to Global INT4 = **`2,689,792 tokens`**) |
+| `VLLM_TPU_SPEC_MAX_CONCURRENCY` | `4` | Auto-disables DFlash2 above `c=4` (`draft_step_hbm_reserve=0.14 GiB`, zero-regression `c=128` decode) |
+| `NUM_SPEC_TOKENS` | `31` | Enables both linear `spec_k=15` and `T=32` Tree-DFlash2 zero-restart on the same live server |
+| `MAX_MODEL_LEN` | `131072` | Full 128K context supported directly in HBM (**`20.5×`** Global concurrency) |
+| `MAX_NUM_SEQS` | `128` | Single unified server for `c=1..4` DFlash2/Tree-DFlash2 and `c=8..128` high-concurrency decode |
+| `GPU_MEMORY_UTILIZATION` | `0.88` | HBM allocation fraction (`11.62 GiB` KV = `21,014` Global INT4 blocks [`2,689,792 tok`] + `384` SWA blocks + `3.75 GiB` headroom) |
 | `VLLM_TPU_TREE_DFLASH2` | `0` | Global default for Tree-DFlash2 (overridable per request via `vllm_xargs`) |
 | `VLLM_TPU_FQ4_EXACT_PREFILL` | `0` | Force exact per-group Pallas W4A8 on `M >= 4096` prefill instead of the per-channel INT8 MXU path |
 | `VLLM_TPU_FQ4_W4A16` | `0` | Force target linears to W4A16 for A/B debugging against W4A8 |

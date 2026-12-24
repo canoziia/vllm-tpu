@@ -46,4 +46,17 @@ Live on TPU v6e-1 (`GPU_MEMORY_UTILIZATION=0.88`, `5.93 GiB` HBM KV budget, `NUM
 - **`c=64` burst (`spec_k=0`)**: all `64` requests ran simultaneously (`Waiting: 0`, `2.4%` Global KV usage).
 - **`Tree-DFlash2 (T=32)`**: runs cleanly across `kv_groups=2 (layers=(13, 39))` (`259.8 tok/s` on LRU code).
 
+## 3. Per-Token Asymmetric INT4 Global KV (`--kv-cache-dtype int4_swa_bf16`) & On-Demand CPU Vision Offload
+
+Matching Meta's Muse Glimmer 1.5 INT4 Global + BF16 Local specification, `vllm_torchtpu/kernels/ragged_paged_attention/int4_global_kv.py` stores each 128-token Global NoPE page in a single 5D `int16` tensor of shape `(num_pages, 136, 1, 1, 128)` (`34,816 B/page` = **`272 B/tok/layer` = `3,536 B/tok` (`3.45 KiB/tok`)** across 13 Global layers — **`1.88×`** smaller than INT8):
+- **Rows `0..127`**: packed unsigned 4-bit `[0..15]` `(q_k0 | q_v0<<4 | q_k1<<8 | q_v1<<12)` per `(token, head_dim)` lane.
+- **Rows `128..135`**: one `(8, 128)` TPU VREG tile of `bf16` per-token `(scale, min)` metadata aligned 1-to-1 with token lanes `0..127` (`k0_s, v0_s, k1_s, v1_s, k0_m, v0_m, k1_m, v1_m`).
+- **Factored Exact FlashAttention**: `Q @ K_hat^T = (Q @ q_k^T) * k_scale + sum(Q) * k_min` and `P @ V_hat = (P * v_scale) @ q_v + sum(P * v_min)` with single-pass Tree-DFlash2 SMEM bitmask support, 1-page decode zero-reread fast path, and donated in-place `pallas::tree_kv_compact_int4`.
+- **On-Demand CPU Vision Offload (`VLLM_TPU_OFFLOAD_VISION=1`)**: mirrors `vllm-sm80`'s `VLLM_DSV41_OFFLOAD_VISION_EMBED` in `vllm/models/muse_glimmer/common/model.py`, offloading all `1.542 GiB` of ViT-G/14 + adapter + projection weights to CPU RAM after loading (`total_hbm_used_gb`: `19.39 -> 15.73 GiB`, `0 B` permanent HBM) and streaming blocks layer-by-layer to TPU on image/video requests (`0.18s` live image inference).
+
+Live on TPU v6e-1 (`GPU_MEMORY_UTILIZATION=0.88`, `MAX_NUM_SEQS=128`, `VLLM_TPU_SPEC_MAX_CONCURRENCY=4`, `VLLM_TPU_OFFLOAD_VISION=1`):
+- **Available HBM KV Budget**: **`11.62 GiB`** (`total_hbm_used_gb=15.73 GiB`, `draft_step_hbm_reserve_gb=0.14 GiB`, `3.75 GiB` XLA/prefill headroom).
+- **Global INT4 HBM KV Capacity**: **`21,014 blocks = 2,689,792 Global tokens`** (`20.5×` 131K contexts — **`75×`** larger than the original `35,840`-token Raiden non-HMA setup!).
+- **SWA-2048 BF16 Pool**: **`384 blocks` (`2.76 GiB`)**, supporting `128` concurrent short/medium requests or `22` simultaneous full 2,048-window long-context decodes.
+
 **Why Host-RAM Raiden Offload was removed**: unlike DeepSeek-V4.1-Flash's sparse-indexer active Host-RAM attention on `vllm-sm80`, `TPURaidenOffloadingConnector` is purely an L2 prefix cache that forced `--disable-hybrid-kv-cache-manager`, disabling SWA eviction across all 44 SWA layers. For external L2 prefix caching, upstream **LMCache** (`LMCacheConnectorV1` / `LMCacheMPConnector`) currently hardcodes `torch.device("cuda:...")` and `torch.cuda.Event` (TPU support is tracked upstream in `LMCache/LMCache#1253`).

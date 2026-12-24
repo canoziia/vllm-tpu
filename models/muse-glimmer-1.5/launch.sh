@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Launch Muse Glimmer 1.5 30B W4A8 (INT4/INT8) on Google TPU v6e-1 with:
 #   - Fractional Q4 W4A8 Pallas TPU kernels
-#   - Mixed-precision KV cache: 13 Global INT8 + 39 SWA-1024 BF16 (int8_swa_bf16) with Hybrid KV Cache Manager (HMA)
-#   - DFlash2 (5L SWA-2048) + runtime Tree-DFlash2 / dynamic spec_k toggle via vllm_xargs
+#   - On-demand CPU vision encoder offload (VLLM_TPU_OFFLOAD_VISION=1, +1.54 GiB HBM)
+#   - Mixed-precision KV cache: 13 Global Asymmetric INT4 (3.45 KiB/tok) + 39 SWA-2048 BF16 (int4_swa_bf16)
+#   - Adaptive DFlash2 + runtime Tree-DFlash2 (auto-disabled above c=4 for zero-regression c=128 decode)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,15 +20,14 @@ HOST="${VLLM_HOST:-0.0.0.0}"
 PORT="${VLLM_PORT:-8000}"
 API_KEY="${VLLM_API_KEY:-tpu-local-key}"
 
-KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-int8_swa_bf16}"
+KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-int4_swa_bf16}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-131072}"
 ENABLE_DFLASH2="${ENABLE_DFLASH2:-1}"
-NUM_SPEC_TOKENS="${NUM_SPEC_TOKENS:-15}"
-# With DFlash2 active, MAX_NUM_SEQS=64 keeps 131K context + multimodal + HMA SWA eviction
-# inside 31.25 GiB HBM; without drafter, MAX_NUM_SEQS=128 unlocks 11+ GiB KV cache.
-if [[ -z "${MAX_NUM_SEQS:-}" ]]; then
-  MAX_NUM_SEQS=$([[ "${ENABLE_DFLASH2}" == "1" ]] && echo 64 || echo 128)
-fi
+NUM_SPEC_TOKENS="${NUM_SPEC_TOKENS:-31}"
+# Adaptive DFlash2 disables drafting above VLLM_TPU_SPEC_MAX_CONCURRENCY=4, so
+# MAX_NUM_SEQS=128 runs both low-concurrency DFlash2/Tree-DFlash2 and zero-regression
+# 128-way high-concurrency decode in one server (~2.2M+ Global INT4 tokens!).
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-128}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.88}"
 LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY:-0}"
@@ -60,9 +60,11 @@ if [[ -z "${LD_PRELOAD:-}" && -f /usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.s
 fi
 
 export VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-NHD}"
+export VLLM_TPU_OFFLOAD_VISION="${VLLM_TPU_OFFLOAD_VISION:-1}"
 export VLLM_TPU_DECOUPLED_SWA_POOL="${VLLM_TPU_DECOUPLED_SWA_POOL:-1}"
-export VLLM_TPU_SWA_POOL_BLOCKS="${VLLM_TPU_SWA_POOL_BLOCKS:-224}"
+export VLLM_TPU_SWA_POOL_BLOCKS="${VLLM_TPU_SWA_POOL_BLOCKS:-384}"
 export VLLM_TPU_DRAFT_SWA_POOL_BLOCKS="${VLLM_TPU_DRAFT_SWA_POOL_BLOCKS:-208}"
+export VLLM_TPU_SPEC_MAX_CONCURRENCY="${VLLM_TPU_SPEC_MAX_CONCURRENCY:-4}"
 export VLLM_TPU_HYBRID_BATCHED_RPA="${VLLM_TPU_HYBRID_BATCHED_RPA:-1}"
 export VLLM_TPU_BATCHED_RPA_DECODE_MAX_BKV_SZ="${VLLM_TPU_BATCHED_RPA_DECODE_MAX_BKV_SZ:-512}"
 export VLLM_TPU_FQ4_FUSED_SWIGLU="${VLLM_TPU_FQ4_FUSED_SWIGLU:-1}"

@@ -38,3 +38,12 @@ Standard DFlash2 already computes all `16 × 16` candidate transition edges `edg
    - `verify_dflash2_tree_greedy_device` walks from root 0 on TPU with zero CPU/D2H synchronization, preserving async pipelining.
    - `pallas::tree_kv_compact_5d` (`donate_argnums=(0,)`) compacts all 52 target 5D KV caches in place in **`0.50 ms`** (down from `2.61 ms` without buffer donation), plus `compact_tree_aux_hidden` for DFlash2 context-KV updates.
    - Live result on TPU v6e-1: **`15.52–15.56 ms/step`**, delivering **`543.9 tok/s` (`+46%` over `lin15`)** on `benchmark-vllm.mjs --mode code` and **`+21%` to `+36%`** over `lin15` across Raft prose, story, and LRU code.
+
+## 4. Concurrency-Adaptive DFlash2 Cutoff (`VLLM_TPU_SPEC_MAX_CONCURRENCY=4`)
+
+At concurrency `c > 4`, TPU v6e-1 approaches the INT8 compute ridge where verifying 16 draft tokens per request adds more compute than accepted tokens recover, and precompiling draft/rejection-sampler buckets up to `MAX_NUM_SEQS=128` reserves `2.27 GiB` of HBM (`draft_step_hbm_reserve_gb`).
+
+With `VLLM_TPU_SPEC_MAX_CONCURRENCY=4` across `vllm/v1/core/sched/scheduler.py`, `vllm/config/vllm.py`, `vllm_torchtpu/spec_decode/dflash.py`, and `vllm_torchtpu/runner/tpu_runner.py`:
+- **`c <= 4`**: DFlash2 / Tree-DFlash2 runs automatically (`c=1` `212–885 tok/s`, `c=4` `660.8 tok/s` = `2.01×` over `spec_k=0`).
+- **`c > 4`**: the scheduler sets `skip_drafts=True`, clears unverified draft tokens, and zeros `num_lookahead_tokens` for both running and newly admitted requests, delivering **zero-regression high-concurrency decode** (`c=64`: `4,643.8 tok/s`; `c=128`: `7,660.3 tok/s` auto vs `7,748.5 tok/s` explicit `spec_k=0`).
+- **16× smaller draft HBM reserve**: draft forward buckets are capped to `[16, 32, 64]` and rejection sampler buckets to `num_reqs=8, padded_logits_length <= 64`, shrinking `draft_step_hbm_reserve_gb` from `2.27 GiB` to **`0.14 GiB`**.
