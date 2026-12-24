@@ -1,10 +1,11 @@
-# Hybrid INT8/BF16 KV Cache & Raiden Host-RAM Offloading
+# Hybrid INT8/BF16 KV Cache & HMA Sizing
 
 ## 1. Hybrid Mixed-Precision KV Cache (`--kv-cache-dtype int8_swa_bf16`)
 
-Muse Glimmer 1.5 uses a **3:1 hybrid attention layout** across its 52 text layers:
-- **39 SWA-2048 RoPE layers**: KV cache length is strictly capped at `2,048` tokens per active request regardless of context length.
-- **13 Global NoPE layers** (indices `3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51`): grow linearly with context length up to `131,072`+ tokens.
+Muse Glimmer 1.5 uses a **3:1 hybrid attention layout** across its 52 text layers, paired with a 5-layer sliding-window DFlash2 drafter:
+- **13 Global NoPE layers** (indices `3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51`): **INT8** (`512 B/tok/layer` = **`6.5 KiB/tok`** total) — the **only** layers whose KV cache grows with context length.
+- **39 Target SWA-1024 RoPE layers**: **BF16** (`1,024 B/tok/layer`), capped at `1,024` tokens per active request under Hybrid KV Cache Manager (HMA).
+- **5 DFlash2 SWA-2048 layers** (`Hkv=8`): **BF16** (`4,096 B/tok/layer`), capped at `2,048` tokens per active request under HMA.
 
 ### Recipe Implementation
 1. **`vllm/config/cache.py`**: registers `"int8_swa_bf16": ("int8", "bfloat16")` and `"fp8_swa_bf16": ("fp8", "bfloat16")` in `KV_CACHE_DTYPE_RECIPES` (using vLLM's per-layer KV dtype resolver: global attention → `int8`, sliding-window attention → `bfloat16`).
@@ -30,22 +31,17 @@ And `NHD` remains 100% compatible with `tp=1` DFlash2 drafter kernels and `kv_up
 | Pure BF16 (`auto`) | 13L BF16 | `13,312 B/tok` | ~967K tokens |
 | Hybrid `int8_swa_bf16` | **13L INT8** | **`6,656 B/tok`** | **~1.93M tokens (2.0×)** |
 
-## 2. Host-RAM KV Cache Offloading (`TPURaidenOffloadingConnector`)
+## 2. Exact Per-Position Native HMA Budgeting & Why Raiden Host Offload Was Removed
 
-On CUDA/SM80 (`vllm-sm80`), LMCache offloads evicted KV prefix blocks to Host DRAM / NVMe. On TPU v6e-1, `vllm-torchtpu` provides the native equivalent: **`TPURaidenOffloadingConnector`** (`--kv-transfer-config`), backed by asynchronous DMA transfers between TPU HBM and Colab Host RAM (`40+ GiB` available on TPU v6e-1 VMs):
+Under vLLM's Hybrid KV Cache Manager (HMA), the 57 attention layers partition into 5 groups (`group_size = 13`: 1 Global INT8 group of 13 layers + 4 interleaved SWA+DFlash2 groups of 11 layers). Because `vllm-torchtpu` overlays identical `(shape, dtype)` tensors across disjoint KV groups at each layer position:
+- Positions `0..8` (9 pos): `Global INT8 (64 KiB) + SWA BF16 (128 KiB)` = `192 KiB`
+- Position `9` (1 pos): `Global INT8 (64 KiB) + SWA BF16 (128 KiB) + DFlash2 BF16 (512 KiB)` = `704 KiB`
+- Position `10` (1 pos): `Global INT8 (64 KiB) + DFlash2 BF16 (512 KiB)` = `576 KiB`
+- Positions `11..12` (2 pos): `Global INT8 (64 KiB)` = `64 KiB`
+- **Exact physical HBM per 128-token block = `3,211,264 B` (`3.0625 MiB`)** vs `9,371,648 B` (`8.94 MiB`) naive uniform-region padding (`2.92×` recovery!).
 
-```bash
---kv-transfer-config '{
-  "kv_connector": "TPURaidenOffloadingConnector",
-  "kv_connector_module_path": "vllm_torchtpu.offload.raiden_connector",
-  "kv_role": "kv_both",
-  "kv_connector_extra_config": {
-    "cpu_bytes_to_use": 17179869184
-  }
-}'
-```
+Live on TPU v6e-1 (`GPU_MEMORY_UTILIZATION=0.88`, `5.93 GiB` HBM KV budget, `NUM_SPEC_TOKENS=31`):
+- **HBM KV Capacity**: **`1,984 blocks = 162,123 tokens`** (`1.24×` concurrency at `131,072` context; `~245K` single-stream tokens — **4.52×** larger than the prior `35,840`-token Raiden non-HMA setup).
+- **78,067-token prompt verification**: ran cleanly in `8.00s` using only **`32.8%`** of HBM KV (`610` Global INT8 blocks + `~41` fixed SWA/DFlash2 window blocks).
 
-Measured live on TPU v6e-1 (`11,162`-token document, `16 GiB` Host-RAM pool across all 57 heterogeneous layers — 13 Global INT8 + 39 SWA BF16 + 5 Drafter BF16):
-- **Cold prefill TTFT (INT8 MXU path)**: **`933.3 ms`** (`11,960 tok/s`)
-- **Warm HBM prefix cache TTFT**: **`44.2 ms`** (**`21.1×` speedup**)
-- **Post-`/reset_prefix_cache` Host-RAM Raiden DMA restore TTFT**: **`77.8 ms`** (**`12.0×` speedup vs fast cold prefill**)
+**Why Host-RAM Raiden Offload was removed**: unlike DeepSeek-V4.1-Flash's sparse-indexer active Host-RAM attention on `vllm-sm80`, `TPURaidenOffloadingConnector` is purely an L2 prefix cache that forced `--disable-hybrid-kv-cache-manager`, disabling SWA eviction across all 44 SWA layers and cutting HBM KV capacity by `4.5×–6×`. For external L2 prefix caching, upstream **LMCache** (`LMCacheConnectorV1` / `LMCacheMPConnector`) currently hardcodes `torch.device("cuda:...")` and `torch.cuda.Event` (TPU support is tracked upstream in `LMCache/LMCache#1253`).

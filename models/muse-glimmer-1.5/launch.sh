@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Launch Muse Glimmer 1.5 30B W4A8 (INT4/INT8) on Google TPU v6e-1 with:
 #   - Fractional Q4 W4A8 Pallas TPU kernels
-#   - Mixed-precision KV cache: 13 Global INT8 + 39 SWA BF16 (int8_swa_bf16)
-#   - DFlash2 + runtime Tree-DFlash2 / dynamic spec_k toggle via vllm_xargs
-#   - Native TPU Raiden Host-RAM KV Offload (LMCache-equivalent L1/L2 prefix caching)
+#   - Mixed-precision KV cache: 13 Global INT8 + 39 SWA-1024 BF16 (int8_swa_bf16) with Hybrid KV Cache Manager (HMA)
+#   - DFlash2 (5L SWA-2048) + runtime Tree-DFlash2 / dynamic spec_k toggle via vllm_xargs
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,18 +20,16 @@ PORT="${VLLM_PORT:-8000}"
 API_KEY="${VLLM_API_KEY:-tpu-local-key}"
 
 KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-int8_swa_bf16}"
-MAX_MODEL_LEN="${MAX_MODEL_LEN:-32768}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-131072}"
 ENABLE_DFLASH2="${ENABLE_DFLASH2:-1}"
 NUM_SPEC_TOKENS="${NUM_SPEC_TOKENS:-15}"
-# With DFlash2 K=15 active, MAX_NUM_SEQS=64 keeps 32K context + multimodal + Raiden offload
+# With DFlash2 active, MAX_NUM_SEQS=64 keeps 131K context + multimodal + HMA SWA eviction
 # inside 31.25 GiB HBM; without drafter, MAX_NUM_SEQS=128 unlocks 11+ GiB KV cache.
 if [[ -z "${MAX_NUM_SEQS:-}" ]]; then
   MAX_NUM_SEQS=$([[ "${ENABLE_DFLASH2}" == "1" ]] && echo 64 || echo 128)
 fi
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
-GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.94}"
-ENABLE_RAIDEN_OFFLOAD="${ENABLE_RAIDEN_OFFLOAD:-1}"
-OFFLOAD_CPU_BYTES="${OFFLOAD_CPU_BYTES:-17179869184}" # 16 GiB Host RAM KV cache
+GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.88}"
 LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY:-0}"
 
 # NHD achieves exact 2.0x INT8 KV compression for num_kv_heads=2, head_dim=128
@@ -105,11 +102,6 @@ fi
 if [[ "${ENABLE_DFLASH2}" == "1" ]]; then
   SPEC_JSON="{\"method\":\"dflash\",\"model\":\"${DRAFT_MODEL_PATH}\",\"num_speculative_tokens\":${NUM_SPEC_TOKENS},\"draft_sample_method\":\"greedy\"}"
   ARGS+=(--speculative-config "${SPEC_JSON}")
-fi
-
-if [[ "${ENABLE_RAIDEN_OFFLOAD}" == "1" ]]; then
-  KV_TRANSFER_JSON="{\"kv_connector\":\"TPURaidenOffloadingConnector\",\"kv_connector_module_path\":\"vllm_torchtpu.offload.raiden_connector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"cpu_bytes_to_use\":${OFFLOAD_CPU_BYTES}}}"
-  ARGS+=(--disable-hybrid-kv-cache-manager --kv-transfer-config "${KV_TRANSFER_JSON}")
 fi
 
 if [[ -n "${PROFILER_DIR:-}" ]]; then

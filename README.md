@@ -1,6 +1,6 @@
 # vllm-tpu
 
-Production vLLM serving stack for **Google TPU v6e-1 (Trillium)**, modeled after [`vllm-sm80`](../vllm-cmp170hx)'s three-branch/worktree architecture and engineered for **Meta Muse Glimmer 1.5 30B W4A8 (`fractional_q4`, INT4 weights / INT8 activations)** with DFlash2 / Tree-DFlash2 speculative decoding, hybrid INT8/BF16 KV cache, and native Host-RAM KV offloading.
+Production vLLM serving stack for **Google TPU v6e-1 (Trillium)**, modeled after [`vllm-sm80`](../vllm-cmp170hx)'s three-branch/worktree architecture and engineered for **Meta Muse Glimmer 1.5 30B W4A8 (`fractional_q4`, INT4 weights / INT8 activations)** with DFlash2 / Tree-DFlash2 speculative decoding and Hybrid KV Cache Manager (HMA) mixed-precision INT8/BF16 KV cache.
 
 ## Repository & Branch Structure
 
@@ -23,7 +23,7 @@ Exact pinned upstream and patched commit SHAs live in [`manifests/vllm.env`](man
 | **Single-Stream Linear Spec (`c=1, spec_k=15`)** | 5L DFlash2 drafter (`+2.3 ms/step`) | **`239.7 tok/s` prose / `372–472 tok/s` code / `1,031 tok/s` counting** (`15.12–15.23 ms/step`) |
 | **Single-Stream Tree-DFlash2 (`c=1, T=32`)** | Single-pass Pallas tree RPA + donated `0.50 ms` KV compact (`+0.33 ms` vs `lin15`) | **`543.9 tok/s` code (`+46%` vs `lin15`) / `231.4 tok/s` Raft prose (`+36%` vs `lin15`) / `1,005 tok/s` counting** (`15.52 ms/step`) |
 | **Multi-Concurrency (`spec_k=0`)** | `32 GiB` HBM, hybrid `batched_rpa` (`bkv=512`), `MAX_NUM_SEQS=128` | **`2,388 tok/s` (`c=32`, 95% ret.) / `4,582 tok/s` (`c=64`, 91% ret.) / `8,043–8,351 tok/s` (`c=128`, `15.33 ms/step`, 83% ret.)** |
-| **Host-RAM KV Offload (`11.2K` / `4K` tok)** | 16 GiB Raiden Host-RAM pool | **`77.8 ms`** (`11.2K`, **`12.0×`**) / **`26.7 ms`** (`4K`, **`10.7×`**) |
+| **HBM KV Cache (HMA + `int8_swa_bf16`)** | `5.93 GiB` HBM (`3.0625 MiB/block`, 13L Global INT8 + 39L SWA-1024 + 5L DFlash2 SWA-2048) | **`162,123 tokens` (`1,984 blocks`, `1.24×` @ 131K)**; `78K` prompt uses only **`32.8%`** KV (~`245K` single-stream) |
 
 ## Key Features
 
@@ -35,15 +35,10 @@ Exact pinned upstream and patched commit SHAs live in [`manifests/vllm.env`](man
 - **Fused Single-Graph `@support_torch_compile` + Decode RPA `bkv_sz=512` Cap**:
   - All 52 Muse Glimmer layers compile into one AOT-cached XLA module (`subgraph_0`) across 11 buckets (`[8..8192]`), boosting single-stream decode from `8.6 tok/s` eager to **`77.5 tok/s` (`12.90 ms/step`)**.
   - Capping TPU v5/v6 decode RPA to `bkv_sz = 512` cut 39-layer SWA attention **8.05×** at `c=32` (`8.11 → 1.01 ms`) and **3.0×** at `c=1` (`0.36 → 0.12 ms`), lifting multi-concurrency throughput to **`2,340 tok/s` (`c=32`)**, **`4,288 tok/s` (`c=64`)**, and **`6,335 tok/s` (`c=128`)**.
-- **Hybrid Mixed-Precision KV Cache (`--kv-cache-dtype int8_swa_bf16`)**:
-  - **13 Global NoPE layers** (`3, 7, ..., 51`) stored in calibrated static **INT8** (`512 B/tok/layer` in `NHD` layout with `kv_packing=4` for `num_kv_heads=2, head_dim=128` — exact 2.0× compression, `rel_l2 = 0.0043` prefill / `0.0049` decode).
-  - **39 SWA-2048 RoPE layers** kept in **BF16** (bounded 2048-token window, zero quantization drift).
-- **Zero-Restart Runtime Speculative Decoding Controls (`vllm_xargs`)**:
-  - `spec_k=0` skips drafter forward cleanly (`77.5 tok/s`, `12.90 ms/step`).
-  - `spec_k=1..15` clamps draft depth per request on the fly: **`spec_k=15`** hits **`216.5–238.5 tok/s` prose / `459–472 tok/s` code / `1,025 tok/s` counting** at `c=1`, while **`spec_k=4`** reaches **`2,431 tok/s`** aggregate at `c=32`.
-  - `tree_dflash2=true` + `tree_size=16..64` toggles compiled Tree-DFlash2 without restarting vLLM.
-- **Host-RAM KV Cache Offloading (LMCache Equivalent on TPU)**:
-  - Native `TPURaidenOffloadingConnector` (16 GiB Host-RAM pool across all 57 heterogeneous layers) restores evicted 11.2K-token prefixes in **`77.8 ms`** vs `933.3 ms` fast cold prefill (**12.0× speedup**; `44.2 ms` warm HBM = **21.1×**).
+- **Hybrid Mixed-Precision KV Cache + Exact HMA Budgeting (`--kv-cache-dtype int8_swa_bf16`)**:
+  - **13 Global NoPE layers** (`3, 7, ..., 51`) stored in calibrated static **INT8** (`512 B/tok/layer` = **`6.5 KiB/tok` total** in `NHD` layout with `kv_packing=4` for `num_kv_heads=2, head_dim=128` — exact 2.0× compression, `rel_l2 = 0.0043` prefill / `0.0049` decode).
+  - **39 Target SWA-1024 layers + 5 DFlash2 SWA-2048 layers** kept in **BF16** with **Hybrid KV Cache Manager (HMA)** active: old blocks outside the sliding windows are evicted automatically, and exact per-position native HMA budgeting (`3,211,264 B/block` vs `9,371,648 B` padded) unlocks **`162,123 tokens` (`1,984 blocks`, `1.24×` @ 131K)** inside `5.93 GiB` HBM alone (`78K` prompt uses only `32.8%` KV).
+  - Native TPU Raiden Host-RAM offload was removed because it disabled HMA (forcing all 44 SWA layers to retain full history) without providing sparse-indexer active attention. Upstream LMCache (`LMCacheConnectorV1` / `LMCacheMPConnector`) currently hardcodes CUDA devices/events and does not support TPU yet (tracked in `LMCache/LMCache#1253`).
 - **Operator-Level MFU Profiling, Benchmarks & Monitoring**:
   - Kernel microbenchmark & autotuner: [`models/muse-glimmer-1.5/scripts/bench_w4a8_kernel.py`](models/muse-glimmer-1.5/scripts/bench_w4a8_kernel.py)
   - XProf per-operator MFU & HBM-BW analyzer: [`scripts/profile-tpu-ops.py`](scripts/profile-tpu-ops.py)
@@ -84,7 +79,7 @@ colab --auth=oauth2 ssh -s v6e-dev -- \
 
 - [Muse Glimmer 1.5 Deployment Guide](models/muse-glimmer-1.5/README.md)
 - [W4A8 Kernels & TPU Runtime Architecture](models/muse-glimmer-1.5/docs/KERNELS-AND-RUNTIME.md)
-- [Hybrid INT8/BF16 KV Cache & Raiden Host-RAM Offloading](models/muse-glimmer-1.5/docs/KV-CACHE-AND-OFFLOAD.md)
+- [Hybrid INT8/BF16 KV Cache & HMA Architecture](models/muse-glimmer-1.5/docs/KV-CACHE-AND-OFFLOAD.md)
 - [Dynamic `spec_k`, DFlash2 & Tree-DFlash2](models/muse-glimmer-1.5/docs/ADAPTIVE-SPECULATIVE-DECODING.md)
 - [Benchmarks & Per-Operator MFU Profiling](models/muse-glimmer-1.5/docs/BENCHMARKS.md)
 - [Prometheus + Grafana Monitoring](monitoring/README.md)
