@@ -22,6 +22,7 @@ import copy
 import dataclasses
 import functools
 import math
+import os
 from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Protocol, cast
 
@@ -258,6 +259,7 @@ def check_kv_caches_cover_block_ids(
     kv_cache_tensors: Iterable[KVCacheTensor],
     num_blocks: int,
     spec_for_layer: Callable[[str], KVCacheSpec],
+    layer_num_blocks: Mapping[str, int] | None = None,
 ) -> None:
     """Check block coverage for dense caches in scheduler-page layout."""
     for kv_cache_tensor in kv_cache_tensors:
@@ -270,12 +272,17 @@ def check_kv_caches_cover_block_ids(
             kv_cache = kv_caches.get(layer_name)
             if kv_cache is None:
                 raise ValueError(f"Missing KV cache for attention layer {layer_name}")
+            expected_blocks = (
+                layer_num_blocks.get(layer_name, num_blocks)
+                if layer_num_blocks is not None
+                else num_blocks
+            )
             for buf in kv_cache if isinstance(kv_cache, tuple) else (kv_cache,):
-                if buf.shape[0] < num_blocks:
+                if buf.shape[0] < expected_blocks:
                     raise ValueError(
                         f"KV cache for {layer_name} holds {buf.shape[0]} "
                         f"blocks, but the scheduler can issue block IDs through "
-                        f"{num_blocks - 1} ({num_blocks} blocks; "
+                        f"{expected_blocks - 1} ({expected_blocks} blocks; "
                         f"{len(kv_cache_tensor.layers)} layer(s) in this "
                         f"{kv_cache_tensor.size}-byte backing allocation). "
                         "TPU kernels do not bounds-check these "
@@ -463,9 +470,19 @@ class KVCacheManager:
             else None
         )
         subpage_packing = self.runner._subpage_kernel_block_size is not None
+        decoupled_swa_pools = (
+            os.environ.get("VLLM_TPU_DECOUPLED_SWA_POOL", "0") == "1"
+            and hma_enabled
+            and has_attention
+            and not has_mamba
+            and not self.runner._unified_kv_layout
+            and self.runner.vllm_config.kv_transfer_config is None
+            and self.runner.parallel_config.pipeline_parallel_size == 1
+        )
         attn_block_size = self.runner._subpage_kernel_block_size or block_size
-        if subpage_packing:
+        if subpage_packing or decoupled_swa_pools:
             self.runner._hybrid_uniform_page_size_bytes = None
+            self.runner._native_hma_bytes_per_block = None
         elif has_attention and not self.runner._unified_kv_layout:
             self._update_attention_page_size_padded(layers, block_size)
             if has_mamba:
@@ -860,6 +877,7 @@ class KVCacheManager:
             and not ds_v41_layers
             and not self.runner._unified_kv_layout
             and not subpage_packing
+            and not decoupled_swa_pools
         ):
             assert backend_cls is not None
             kv_cache_spec = self._pad_native_attention_regions(
@@ -2425,10 +2443,22 @@ class KVCacheManager:
                 kv_cache_config.num_blocks,
             )
 
-        # Pure-attention HMA groups overlay native placement regions. The
+        group_num_blocks = getattr(kv_cache_config, "group_num_blocks", None)
+        layer_num_blocks: dict[str, int] = {}
+        if group_num_blocks is not None:
+            for group, g_blocks in zip(
+                kv_cache_config.kv_cache_groups, group_num_blocks, strict=True
+            ):
+                for lname in group.layer_names:
+                    layer_num_blocks[lname] = g_blocks
+
+        # Pure-attention HMA groups overlay native placement regions unless
+        # decoupled per-group pools allocate each group independently. The
         # non-unified Mamba path instead budgets separate typed arrays in
         # _update_mamba_page_size_padded and must keep those allocations.
-        share_attention_regions = not kv_cache_config.has_mamba_layers
+        share_attention_regions = (
+            not kv_cache_config.has_mamba_layers and group_num_blocks is None
+        )
         attention_regions: dict[
             tuple[int, int],
             dict[
@@ -2667,8 +2697,9 @@ class KVCacheManager:
                         kbs, subpage_split = attn_subpage_layout.get(
                             layer_name, (kv_cache_spec.block_size, 1)
                         )
+                        layer_blocks = layer_num_blocks.get(layer_name, num_blocks)
                         kv_cache_shape = backend_cls.get_kv_cache_shape(
-                            num_blocks * subpage_split,
+                            layer_blocks * subpage_split,
                             dcp_replicated_page_tokens(
                                 self.runner.vllm_config.compilation_config.static_forward_context.get(  # noqa: E501
                                     layer_name
@@ -2710,6 +2741,7 @@ class KVCacheManager:
                 kv_cache_config.kv_cache_tensors,
                 kv_cache_config.num_blocks,
                 layer_name_to_spec.__getitem__,
+                layer_num_blocks=layer_num_blocks or None,
             )
 
         # Use tpu_bind_kv_cache to bind KV caches to attention layers using layer names
