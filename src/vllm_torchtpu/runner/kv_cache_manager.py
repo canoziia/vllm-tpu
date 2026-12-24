@@ -943,6 +943,7 @@ class KVCacheManager:
         if len(groups) <= 1:
             return kv_cache_specs
         native_pages = {}
+        pos_geometries: dict[int, dict[tuple[tuple[int, ...], torch.dtype], int]] = {}
         for group in groups:
             leaves = group_leaf_specs(group)
             assert leaves and all(isinstance(leaf, AttentionSpec) for leaf in leaves), (
@@ -963,7 +964,9 @@ class KVCacheManager:
                     f"must own the same shape; group {group.layer_names} has "
                     f"owned shapes {sorted(owned)}"
                 )
-            for leaf in leaves:
+            named_specs = group_named_specs(group)
+            for pos, layer_name in enumerate(group.layer_names):
+                leaf = named_specs[layer_name]
                 assert isinstance(leaf, AttentionSpec)
                 backend = (
                     PallasMLAttentionBackend
@@ -971,8 +974,8 @@ class KVCacheManager:
                     else backend_cls
                 )
                 shape = (
-                    next(iter(owned))
-                    if owned
+                    owned_block_shapes[layer_name]
+                    if layer_name in owned_block_shapes
                     else tuple(
                         backend.get_kv_cache_shape(
                             1,
@@ -983,8 +986,11 @@ class KVCacheManager:
                         )
                     )
                 )
-                native_pages[shape, leaf.dtype] = math.prod(shape) * leaf.dtype.itemsize
+                nbytes = math.prod(shape) * leaf.dtype.itemsize
+                native_pages[shape, leaf.dtype] = nbytes
+                pos_geometries.setdefault(pos, {})[shape, leaf.dtype] = nbytes
         if len(native_pages) <= 1:
+            self.runner._native_hma_bytes_per_block = None
             return kv_cache_specs
         # Each layer position can contain at most one array of each native
         # geometry. Repeated groups with the same geometry add no HBM cost.
@@ -995,12 +1001,31 @@ class KVCacheManager:
                 for spec in kv_cache_specs.values()
             ),
         )
-        logger.info(
-            "Pure-attention HMA: budgeting %d native cache geometries per "
-            "layer region, %d bytes per block",
-            len(native_pages),
-            page_bytes,
+        group_size = max(len(group.layer_names) for group in groups)
+        exact_bytes_per_block = sum(
+            sum(geoms.values()) for geoms in pos_geometries.values()
         )
+        padded_bytes_per_block = group_size * page_bytes
+        if 0 < exact_bytes_per_block < padded_bytes_per_block:
+            self.runner._native_hma_bytes_per_block = exact_bytes_per_block
+            logger.info(
+                "Pure-attention HMA: budgeting %d native cache geometries "
+                "(padded=%d B/pos, exact total=%d B/block vs %d B padded "
+                "across %d layer positions)",
+                len(native_pages),
+                page_bytes,
+                exact_bytes_per_block,
+                padded_bytes_per_block,
+                group_size,
+            )
+        else:
+            self.runner._native_hma_bytes_per_block = None
+            logger.info(
+                "Pure-attention HMA: budgeting %d native cache geometries per "
+                "layer region, %d bytes per block",
+                len(native_pages),
+                page_bytes,
+            )
         return {
             name: replace_layer_spec(
                 spec,
@@ -1219,11 +1244,17 @@ class KVCacheManager:
 
         if not attn_page_sizes:
             return
-        elif len(attn_page_sizes) > 1 and _mla_with_full_attention_only(layers):
+        elif len(attn_page_sizes) > 1 and (
+            _mla_with_full_attention_only(layers)
+            or (
+                self.runner.scheduler_config.disable_hybrid_kv_cache_manager
+                and not any(isinstance(m, MambaBase) for m in layers.values())
+            )
+        ):
             # vLLM puts these specs (one block size) in one
             # `UniformTypeKVCacheSpecs` group whose page is the sum of the
-            # layer pages, as for a DSA indexer beside its MLA cache. Each
-            # layer keeps its native page; padding them would only waste HBM.
+            # layer pages. Each layer keeps its native page; padding them
+            # would only waste HBM.
             self.runner._hybrid_uniform_page_size_bytes = None
         elif len(attn_page_sizes) > 1:
             uniform_page_size_bytes = max(attn_page_sizes)
@@ -1621,6 +1652,29 @@ class KVCacheManager:
             num_blocks = self._compact_mamba_attn_num_blocks(sizing, avail)
         self.runner.cache_config.num_gpu_blocks_override = num_blocks
         self._log_compact_mamba_split(num_blocks, sizing, avail)
+
+    def size_native_hma_kv_cache(self, avail: int) -> None:
+        """Set `cache_config.num_gpu_blocks_override` from exact per-position
+        native HMA physical bytes per block after the HBM profile run."""
+        exact_bpb = self.runner._native_hma_bytes_per_block
+        if exact_bpb is None or exact_bpb <= 0:
+            return
+        cache_config = self.runner.cache_config
+        if cache_config.num_gpu_blocks_override is not None:
+            return
+        if avail <= 0:
+            return
+        num_blocks = int(avail // exact_bpb)
+        if num_blocks <= 0:
+            return
+        cache_config.num_gpu_blocks_override = num_blocks
+        logger.info(
+            "Pure-attention HMA: setting num_gpu_blocks_override=%d from "
+            "exact physical KV footprint (%d B/block, avail=%.2f GiB).",
+            num_blocks,
+            exact_bpb,
+            avail / (1024**3),
+        )
 
     @staticmethod
     def _validate_attention_free_compact_mamba_fit(

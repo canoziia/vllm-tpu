@@ -1050,6 +1050,10 @@ class TPUModelRunner(GPUModelRunner):
         # Set by `_update_*_page_size_padded` for hybrid attention
         # models so vLLM sees a uniform page size across groups.
         self._hybrid_uniform_page_size_bytes: int | None = None
+        # Exact physical HBM bytes per block for pure-attention HMA layouts
+        # when per-position native geometries vary (e.g. a 5-layer SWA drafter
+        # overlaid on only 5 of 13 target layer positions).
+        self._native_hma_bytes_per_block: int | None = None
         # Set by `get_kv_cache_spec` when pure-attention HMA sub-page packing
         # builds unpinned specs at a kernel block size.
         self._subpage_kernel_block_size: int | None = None
@@ -8514,6 +8518,15 @@ class TPUModelRunner(GPUModelRunner):
         )
         return {**limits, "samples": samples}
 
+    def _effective_linear_spec_k(self) -> int:
+        assert self.speculative_config is not None
+        k = self.speculative_config.num_speculative_tokens
+        if getattr(self.speculative_config, "method", None) == "dflash":
+            block_size = getattr(self.drafter, "block_size", None)
+            if block_size is not None and block_size > 1:
+                k = min(k, int(block_size) - 1)
+        return k
+
     def _spec_verify_bucket_reachable(self, num_tokens: int, num_reqs: int) -> bool:
         """Whether a spec-decode verify step can land in this bucket pair.
 
@@ -8525,8 +8538,7 @@ class TPUModelRunner(GPUModelRunner):
         num_tokens]. E.g. with K=3, num_reqs=8 covers at most 32 positions, so
         padded_logits_length=768 never pairs with it.
         """
-        assert self.speculative_config is not None
-        k = self.speculative_config.num_speculative_tokens
+        k = self._effective_linear_spec_k()
         tokens_paddings = sorted(self.num_tokens_paddings)
         idx = bisect.bisect_left(tokens_paddings, num_tokens)
         prev_num_tokens = tokens_paddings[idx - 1] if idx > 0 else 0
@@ -8542,8 +8554,7 @@ class TPUModelRunner(GPUModelRunner):
         exceed max_num_batched_tokens (the largest bucket); logits rows never
         do, hence the min.
         """
-        assert self.speculative_config is not None
-        k = self.speculative_config.num_speculative_tokens
+        k = self._effective_linear_spec_k()
         return _get_padded_token_len(
             self.num_tokens_paddings,
             min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
