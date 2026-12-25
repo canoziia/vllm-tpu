@@ -136,9 +136,11 @@ def _make_int4_global_rpa_kernel(
     has_tree_mask: bool,
     skip_kv_update: bool,
     bq_prefill: int = 32,
+    bkv_pages: int = 1,
 ):
     num_kv_heads = 2
     g = num_q_heads // num_kv_heads  # 16 for Muse Glimmer 1.5
+    bkv_toks = bkv_pages * PAGE_SIZE
     mask_val_py = float(DEFAULT_MASK_VALUE)
     log2e_py = 1.4426950408889634
     sm_scale_py = float(sm_scale)
@@ -186,6 +188,7 @@ def _make_int4_global_rpa_kernel(
         row_iota = lax.broadcasted_iota(jnp.int32, (PAGE_SIZE, HEAD_DIM), 0)
         lane_iota_meta = lax.broadcasted_iota(jnp.int32, (META_ROWS, PAGE_SIZE), 1)
         k_iota_128 = lax.broadcasted_iota(jnp.int32, (1, PAGE_SIZE), 1)
+        k_iota_bkv = lax.broadcasted_iota(jnp.int32, (1, bkv_toks), 1)
 
         def _update_req_pages(req_idx, q_start, q_len, kv_len):
             """Write new tokens [q_start : q_start + q_len) into kv_cache pages."""
@@ -316,36 +319,40 @@ def _make_int4_global_rpa_kernel(
         def _flash_step_head(
             q_mat,       # [B, 128] bf16  (B = bq * 16)
             q_sum,       # [B, 1] f32
-            q_k_mat,     # [128, 128] bf16 (uint4 values as bf16)
-            q_v_mat,     # [128, 128] bf16
-            k_scale_1d,  # [1, 128] f32
-            v_scale_1d,  # [1, 128] f32
-            k_min_1d,    # [1, 128] f32
-            v_min_1d,    # [1, 128] f32
-            valid_mask,  # [B, 128] bool
+            q_k_mat,     # [BKV, 128] bf16 (uint4 values as bf16)
+            q_v_mat,     # [BKV, 128] bf16
+            k_scale_1d,  # [1, BKV] f32
+            v_scale_1d,  # [1, BKV] f32
+            k_min_1d,    # [1, BKV] f32
+            v_min_1d,    # [1, BKV] f32
+            valid_mask,  # [B, BKV] bool OR None (fully valid causal fast path)
             m_prev,      # [B, 1] f32
             l_prev,      # [B, 1] f32
             acc_prev,    # [B, 128] f32
         ):
             # S = ((Q @ q_k^T) * k_scale + q_sum * k_min) * sm_scale
+            # When soft_cap is None, caller pre-multiplies k_scale_1d & k_min_1d
+            # by sm_scale * log2(e) on [1, BKV], saving one full [B, BKV] VPU mul!
             qk_raw = lax.dot_general(
                 q_mat,
                 q_k_mat,
                 (((1,), (1,)), ((), ())),
                 preferred_element_type=jnp.float32,
-            )  # [B, 128]
+            )  # [B, BKV]
             if soft_cap_py is not None:
                 s = (qk_raw * k_scale_1d + q_sum * k_min_1d) * sm_scale_f32
                 s = jnp.tanh(s / jnp.float32(soft_cap_py)) * (
                     jnp.float32(soft_cap_py) * log2e_f32
                 )
             else:
-                s = (qk_raw * k_scale_1d + q_sum * k_min_1d) * sm_scale_log2e_f32
-            s = jnp.where(valid_mask, s, mask_val)
+                s = qk_raw * k_scale_1d + q_sum * k_min_1d
+            if valid_mask is not None:
+                s = jnp.where(valid_mask, s, mask_val)
 
             m_curr = jnp.maximum(m_prev, jnp.max(s, axis=-1, keepdims=True))
             p = jnp.exp2(s - m_curr)
-            p = jnp.where(valid_mask, p, jnp.float32(0.0))
+            if valid_mask is not None:
+                p = jnp.where(valid_mask, p, jnp.float32(0.0))
             alpha = jnp.exp2(m_prev - m_curr)
             l_new = l_prev * alpha + jnp.sum(p, axis=-1, keepdims=True)
 
@@ -361,14 +368,140 @@ def _make_int4_global_rpa_kernel(
             acc_new = acc_prev * alpha + pv + p_vm
             return m_curr, l_new, acc_new
 
-        def _unpack_page(sem_idx):
+        def _flash_step_dequant(
+            q_mat,       # [B, 128] bf16
+            k_bf16,      # [BKV, 128] bf16 (already dequantized & pre-scaled when soft_cap is None)
+            v_bf16,      # [BKV, 128] bf16 (already dequantized)
+            valid_mask,  # [B, BKV] bool OR None
+            m_prev,      # [B, 1] f32
+            l_prev,      # [B, 1] f32
+            acc_prev,    # [B, 128] f32
+        ):
+            s = lax.dot_general(
+                q_mat,
+                k_bf16,
+                (((1,), (1,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )  # [B, BKV]
+            if soft_cap_py is not None:
+                s = jnp.tanh((s * sm_scale_f32) / jnp.float32(soft_cap_py)) * (
+                    jnp.float32(soft_cap_py) * log2e_f32
+                )
+            if valid_mask is not None:
+                s = jnp.where(valid_mask, s, mask_val)
+
+            m_curr = jnp.maximum(m_prev, jnp.max(s, axis=-1, keepdims=True))
+            p = jnp.exp2(s - m_curr)
+            if valid_mask is not None:
+                p = jnp.where(valid_mask, p, jnp.float32(0.0))
+            alpha = jnp.exp2(m_prev - m_curr)
+            l_new = l_prev * alpha + jnp.sum(p, axis=-1, keepdims=True)
+            pv = lax.dot_general(
+                p.astype(jnp.bfloat16),
+                v_bf16,
+                (((1,), (0,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
+            acc_new = acc_prev * alpha + pv
+            return m_curr, l_new, acc_new
+
+        def _unpack_pages_dequant(sem_idx, n_pages: int):
+            """Unpack and directly dequantize [BKV, 128] K/V in O(BKV*128) VPU ops."""
+            if n_pages == 1:
+                data_i32 = page_x2_ref[sem_idx, 0:PAGE_SIZE, :].astype(jnp.int32)
+                meta_f32 = pltpu.bitcast(
+                    page_x2_ref[sem_idx, PAGE_SIZE:PAGE_ROWS, :], jnp.bfloat16
+                ).astype(jnp.float32)
+            else:
+                data_i32 = jnp.concatenate(
+                    [
+                        page_x2_ref[
+                            sem_idx,
+                            pi * PAGE_ROWS : pi * PAGE_ROWS + PAGE_SIZE,
+                            :,
+                        ].astype(jnp.int32)
+                        for pi in range(n_pages)
+                    ],
+                    axis=0,
+                )
+                meta_f32 = jnp.concatenate(
+                    [
+                        pltpu.bitcast(
+                            page_x2_ref[
+                                sem_idx,
+                                pi * PAGE_ROWS + PAGE_SIZE : (pi + 1) * PAGE_ROWS,
+                                :,
+                            ],
+                            jnp.bfloat16,
+                        ).astype(jnp.float32)
+                        for pi in range(n_pages)
+                    ],
+                    axis=1,
+                )
+
+            k_mul = sm_scale_log2e_f32 if soft_cap_py is None else jnp.float32(1.0)
+            k0_s = (meta_f32[0, :] * k_mul)[:, None]
+            v0_s = meta_f32[1, :][:, None]
+            k1_s = (meta_f32[2, :] * k_mul)[:, None]
+            v1_s = meta_f32[3, :][:, None]
+            k0_m = (meta_f32[4, :] * k_mul)[:, None]
+            v0_m = meta_f32[5, :][:, None]
+            k1_m = (meta_f32[6, :] * k_mul)[:, None]
+            v1_m = meta_f32[7, :][:, None]
+
+            mask_4b = jnp.int32(0xF)
+            k0 = ((data_i32 & mask_4b).astype(jnp.float32) * k0_s + k0_m).astype(
+                jnp.bfloat16
+            )
+            v0 = (
+                ((data_i32 >> jnp.int32(4)) & mask_4b).astype(jnp.float32) * v0_s
+                + v0_m
+            ).astype(jnp.bfloat16)
+            k1 = (
+                ((data_i32 >> jnp.int32(8)) & mask_4b).astype(jnp.float32) * k1_s
+                + k1_m
+            ).astype(jnp.bfloat16)
+            v1 = (
+                ((data_i32 >> jnp.int32(12)) & mask_4b).astype(jnp.float32) * v1_s
+                + v1_m
+            ).astype(jnp.bfloat16)
+            return k0, v0, k1, v1
+
+        def _unpack_pages(sem_idx, n_pages: int):
             # Use signed int32 (NOT uint32!) so int32->float32 lowers to a single
             # hardware VCVT instruction instead of 6-op unsigned emulation.
             # Masking with & 0xF clears the sign bit so values are exact [0..15].
-            data_i32 = page_x2_ref[sem_idx, 0:PAGE_SIZE, :].astype(jnp.int32)
-            meta_f32 = pltpu.bitcast(
-                page_x2_ref[sem_idx, PAGE_SIZE:PAGE_ROWS, :], jnp.bfloat16
-            ).astype(jnp.float32)
+            if n_pages == 1:
+                data_i32 = page_x2_ref[sem_idx, 0:PAGE_SIZE, :].astype(jnp.int32)
+                meta_f32 = pltpu.bitcast(
+                    page_x2_ref[sem_idx, PAGE_SIZE:PAGE_ROWS, :], jnp.bfloat16
+                ).astype(jnp.float32)
+            else:
+                data_i32 = jnp.concatenate(
+                    [
+                        page_x2_ref[
+                            sem_idx,
+                            pi * PAGE_ROWS : pi * PAGE_ROWS + PAGE_SIZE,
+                            :,
+                        ].astype(jnp.int32)
+                        for pi in range(n_pages)
+                    ],
+                    axis=0,
+                )
+                meta_f32 = jnp.concatenate(
+                    [
+                        pltpu.bitcast(
+                            page_x2_ref[
+                                sem_idx,
+                                pi * PAGE_ROWS + PAGE_SIZE : (pi + 1) * PAGE_ROWS,
+                                :,
+                            ],
+                            jnp.bfloat16,
+                        ).astype(jnp.float32)
+                        for pi in range(n_pages)
+                    ],
+                    axis=1,
+                )
 
             mask_4b = jnp.int32(0xF)
             qk0 = (data_i32 & mask_4b).astype(jnp.float32).astype(jnp.bfloat16)
@@ -392,14 +525,46 @@ def _make_int4_global_rpa_kernel(
         def _attend_tile(req_idx, q_start_tile, bq_act, q_offset_in_req, q_len, kv_len, is_decode):
             """Attend one Q tile of static height `bq_static` (1 for decode, bq_prefill otherwise)."""
             bq_static = 1 if is_decode else bq_prefill
+            n_pg = bkv_pages
+            step_toks = n_pg * PAGE_SIZE
             b_rows = bq_static * g
             prefix_len = kv_len - q_len
             num_pages = (kv_len + PAGE_SIZE - 1) // PAGE_SIZE
 
-            # Load Q tile [bq_static, 32, 128] via aligned copy when possible;
-            # q_hbm_ref has shape [M_q_pad, 32, 128], reshape to [M_q_pad * 32, 128]
-            # where 32 is a multiple of 8! So ANY token index q_start_tile is
-            # 32-row aligned along axis 0!
+            # Max valid page for this Q tile (causal skipping!)
+            max_q_pos_tile = prefix_len + jnp.minimum(
+                q_offset_in_req + bq_act - 1, q_len - 1
+            )
+            max_pages_tile = (
+                num_pages
+                if has_tree_mask
+                else jnp.minimum(num_pages, (max_q_pos_tile // PAGE_SIZE) + 1)
+            )
+            num_blks_tile = (max_pages_tile + n_pg - 1) // n_pg
+
+            def _start_blk(blk_i, sem_i):
+                p_base = blk_i * n_pg
+                for pi in range(n_pg):
+                    p = jnp.minimum(p_base + pi, max_pages_tile - 1)
+                    phys = page_indices_ref[req_idx * pages_per_seq + p]
+                    pltpu.make_async_copy(
+                        updated_kv_hbm_ref.at[phys, :, :],
+                        page_x2_ref.at[sem_i, pl.ds(pi * PAGE_ROWS, PAGE_ROWS), :],
+                        dma_sems.at[sem_i],
+                    ).start()
+
+            def _wait_blk(blk_i, sem_i):
+                p_base = blk_i * n_pg
+                for pi in range(n_pg):
+                    p = jnp.minimum(p_base + pi, max_pages_tile - 1)
+                    phys = page_indices_ref[req_idx * pages_per_seq + p]
+                    pltpu.make_async_copy(
+                        updated_kv_hbm_ref.at[phys, :, :],
+                        page_x2_ref.at[sem_i, pl.ds(pi * PAGE_ROWS, PAGE_ROWS), :],
+                        dma_sems.at[sem_i],
+                    ).wait()
+
+            # Load Q tile [bq_static, 32, 128] overlapped with KV block 0 prefetch!
             q_flat_hbm = q_hbm_ref.reshape(q_hbm_ref.shape[0] * num_q_heads, HEAD_DIM)
             q_flat_vmem = q_tile_ref.reshape(bq_prefill * num_q_heads, HEAD_DIM)
             q_copy = pltpu.make_async_copy(
@@ -408,15 +573,7 @@ def _make_int4_global_rpa_kernel(
                 dma_sems.at[2],
             )
             q_copy.start()
-
-            # Start prefetching page 0 immediately while Q loads!
-            p0_phys = page_indices_ref[req_idx * pages_per_seq + 0]
-            p0_copy = pltpu.make_async_copy(
-                updated_kv_hbm_ref.at[p0_phys, :, :],
-                page_x2_ref.at[0],
-                dma_sems.at[0],
-            )
-            p0_copy.start()
+            _start_blk(0, 0)
             q_copy.wait()
 
             # Split Q into head 0 [bq_static * 16, 128] and head 1 [bq_static * 16, 128]
@@ -430,12 +587,9 @@ def _make_int4_global_rpa_kernel(
             q_row_tok = lax.broadcasted_iota(jnp.int32, (b_rows, 1), 0) // g
             q_local = q_offset_in_req + q_row_tok
             q_pos = prefix_len + q_local
+            min_q_pos_tile = prefix_len + q_offset_in_req
 
             if has_tree_mask and not is_decode:
-                # Gather tree_ancestor_bits [b_rows, 1] uint32 from SMEM
-                q_local_clamped = jnp.minimum(q_local, tree_size - 1)
-                # Build row-wise bitmask from SMEM scalars via simple indexed table:
-                # tree_size <= 32, bq_static <= 32 -> direct scalar lookup per token row.
                 bits_rows = []
                 for ti in range(bq_static):
                     ql_i = jnp.minimum(q_offset_in_req + ti, tree_size - 1)
@@ -452,77 +606,98 @@ def _make_int4_global_rpa_kernel(
             l1 = jnp.zeros((b_rows, 1), dtype=jnp.float32)
             acc1 = jnp.zeros((b_rows, HEAD_DIM), dtype=jnp.float32)
 
-            # Max valid page for this Q tile (causal skipping!)
-            max_q_pos_tile = prefix_len + jnp.minimum(
-                q_offset_in_req + bq_act - 1, q_len - 1
-            )
-            max_pages_tile = (
-                num_pages
-                if has_tree_mask
-                else jnp.minimum(num_pages, (max_q_pos_tile // PAGE_SIZE) + 1)
-            )
+            k_iota = k_iota_bkv
 
-            def _page_body(p_idx, carry):
+            def _run_blk(blk_idx, carry, use_mask: bool):
                 m0_c, l0_c, acc0_c, m1_c, l1_c, acc1_c = carry
-                cur_sem = p_idx & 1
+                cur_sem = blk_idx & 1
                 nxt_sem = cur_sem ^ 1
-                has_nxt = (p_idx + 1) < max_pages_tile
+                has_nxt = (blk_idx + 1) < num_blks_tile
 
-                def _start_nxt():
-                    nxt_phys = page_indices_ref[req_idx * pages_per_seq + (p_idx + 1)]
-                    pltpu.make_async_copy(
-                        updated_kv_hbm_ref.at[nxt_phys, :, :],
-                        page_x2_ref.at[nxt_sem],
-                        dma_sems.at[nxt_sem],
-                    ).start()
+                lax.cond(has_nxt, lambda: _start_blk(blk_idx + 1, nxt_sem), lambda: None)
+                _wait_blk(blk_idx, cur_sem)
 
-                lax.cond(has_nxt, _start_nxt, lambda: None)
-
-                # Wait for current page DMA (we re-create handle to wait on cur_sem)
-                cur_phys = page_indices_ref[req_idx * pages_per_seq + p_idx]
-                pltpu.make_async_copy(
-                    updated_kv_hbm_ref.at[cur_phys, :, :],
-                    page_x2_ref.at[cur_sem],
-                    dma_sems.at[cur_sem],
-                ).wait()
-
-                qk0, qv0, qk1, qv1, meta_f32 = _unpack_page(cur_sem)
-                k0_s = meta_f32[0:1, :]
-                v0_s = meta_f32[1:2, :]
-                k1_s = meta_f32[2:3, :]
-                v1_s = meta_f32[3:4, :]
-                k0_m = meta_f32[4:5, :]
-                v0_m = meta_f32[5:6, :]
-                k1_m = meta_f32[6:7, :]
-                v1_m = meta_f32[7:8, :]
-
-                k_pos = p_idx * PAGE_SIZE + k_iota_128  # [1, 128]
-                if has_tree_mask and not is_decode:
-                    k_local = k_pos - prefix_len
-                    in_prefix = k_pos < prefix_len
-                    in_tree = (k_local >= 0) & (k_local < q_len)
-                    k_local_safe = jnp.where(in_tree, k_local, 0).astype(jnp.uint32)
-                    bit_on = ((q_tree_bits >> k_local_safe) & jnp.uint32(1)) != 0
-                    valid_mask = in_prefix | (in_tree & bit_on)
+                if not use_mask:
+                    vm = None
                 else:
-                    valid_mask = (k_pos <= q_pos) & (k_pos < kv_len)
+                    k_pos = blk_idx * step_toks + k_iota  # [1, step_toks]
+                    if has_tree_mask and not is_decode:
+                        k_local = k_pos - prefix_len
+                        in_prefix = k_pos < prefix_len
+                        in_tree = (k_local >= 0) & (k_local < q_len)
+                        k_local_safe = jnp.where(in_tree, k_local, 0).astype(jnp.uint32)
+                        bit_on = ((q_tree_bits >> k_local_safe) & jnp.uint32(1)) != 0
+                        vm = in_prefix | (in_tree & bit_on)
+                    else:
+                        vm = (k_pos <= q_pos) & (k_pos < kv_len)
+
+                # On prefill (b_rows >= 512 >> head_dim=128), direct [BKV, 128]
+                # dequant eliminates 5x [b_rows, BKV] VPU sweeps (~16-40x less
+                # VPU work than factored math); decode (b_rows=16) stays factored.
+                if not is_decode and b_rows >= HEAD_DIM * 2:
+                    k0_bf, v0_bf, k1_bf, v1_bf = _unpack_pages_dequant(cur_sem, n_pg)
+                    m0_c, l0_c, acc0_c = _flash_step_dequant(
+                        q0, k0_bf, v0_bf, vm, m0_c, l0_c, acc0_c
+                    )
+                    m1_c, l1_c, acc1_c = _flash_step_dequant(
+                        q1, k1_bf, v1_bf, vm, m1_c, l1_c, acc1_c
+                    )
+                    return m0_c, l0_c, acc0_c, m1_c, l1_c, acc1_c
+
+                qk0, qv0, qk1, qv1, meta_f32 = _unpack_pages(cur_sem, n_pg)
+                if soft_cap_py is None:
+                    k0_s = meta_f32[0:1, :] * sm_scale_log2e_f32
+                    k1_s = meta_f32[2:3, :] * sm_scale_log2e_f32
+                    k0_m = meta_f32[4:5, :] * sm_scale_log2e_f32
+                    k1_m = meta_f32[6:7, :] * sm_scale_log2e_f32
+                else:
+                    k0_s = meta_f32[0:1, :]
+                    k1_s = meta_f32[2:3, :]
+                    k0_m = meta_f32[4:5, :]
+                    k1_m = meta_f32[6:7, :]
+                v0_s = meta_f32[1:2, :]
+                v1_s = meta_f32[3:4, :]
+                v0_m = meta_f32[5:6, :]
+                v1_m = meta_f32[7:8, :]
 
                 m0_c, l0_c, acc0_c = _flash_step_head(
                     q0, q0_sum, qk0, qv0, k0_s, v0_s, k0_m, v0_m,
-                    valid_mask, m0_c, l0_c, acc0_c,
+                    vm, m0_c, l0_c, acc0_c,
                 )
                 m1_c, l1_c, acc1_c = _flash_step_head(
                     q1, q1_sum, qk1, qv1, k1_s, v1_s, k1_m, v1_m,
-                    valid_mask, m1_c, l1_c, acc1_c,
+                    vm, m1_c, l1_c, acc1_c,
                 )
                 return m0_c, l0_c, acc0_c, m1_c, l1_c, acc1_c
 
-            m0, l0, acc0, m1, l1, acc1 = lax.fori_loop(
-                0,
-                max_pages_tile,
-                _page_body,
-                (m0, l0, acc0, m1, l1, acc1),
-            )
+            if has_tree_mask and not is_decode:
+                m0, l0, acc0, m1, l1, acc1 = lax.fori_loop(
+                    0,
+                    num_blks_tile,
+                    lambda bi, c: _run_blk(bi, c, True),
+                    (m0, l0, acc0, m1, l1, acc1),
+                )
+            else:
+                # Split into two clean branch-free loops so Mosaic keeps all
+                # accumulators in hardware VREGs with zero inner lax.cond spill:
+                #   Loop 1 [0 .. num_full_blks): 100% causally valid, zero masks.
+                #   Loop 2 [num_full_blks .. num_blks_tile): diagonal/tail masked.
+                num_full_blks = jnp.minimum(
+                    num_blks_tile,
+                    jnp.minimum(min_q_pos_tile, kv_len) // step_toks,
+                )
+                carry = lax.fori_loop(
+                    0,
+                    num_full_blks,
+                    lambda bi, c: _run_blk(bi, c, False),
+                    (m0, l0, acc0, m1, l1, acc1),
+                )
+                m0, l0, acc0, m1, l1, acc1 = lax.fori_loop(
+                    num_full_blks,
+                    num_blks_tile,
+                    lambda bi, c: _run_blk(bi, c, True),
+                    carry,
+                )
 
             o0 = (acc0 / jnp.maximum(l0, 1e-12)).astype(jnp.bfloat16).reshape(
                 bq_static, g, HEAD_DIM
@@ -658,16 +833,27 @@ def _make_int4_global_rpa_kernel(
                     l_init = jnp.zeros((g, 1), dtype=jnp.float32)
                     acc_init = jnp.zeros((g, HEAD_DIM), dtype=jnp.float32)
 
+                    if soft_cap_py is None:
+                        k0_s = meta_f32[0:1, :] * sm_scale_log2e_f32
+                        k1_s = meta_f32[2:3, :] * sm_scale_log2e_f32
+                        k0_m = meta_f32[4:5, :] * sm_scale_log2e_f32
+                        k1_m = meta_f32[6:7, :] * sm_scale_log2e_f32
+                    else:
+                        k0_s = meta_f32[0:1, :]
+                        k1_s = meta_f32[2:3, :]
+                        k0_m = meta_f32[4:5, :]
+                        k1_m = meta_f32[6:7, :]
+
                     _, l0, acc0 = _flash_step_head(
                         q0, q0_sum, qk0, qv0,
-                        meta_f32[0:1, :], meta_f32[1:2, :],
-                        meta_f32[4:5, :], meta_f32[5:6, :],
+                        k0_s, meta_f32[1:2, :],
+                        k0_m, meta_f32[5:6, :],
                         valid_mask, m_init, l_init, acc_init,
                     )
                     _, l1, acc1 = _flash_step_head(
                         q1, q1_sum, qk1, qv1,
-                        meta_f32[2:3, :], meta_f32[3:4, :],
-                        meta_f32[6:7, :], meta_f32[7:8, :],
+                        k1_s, meta_f32[3:4, :],
+                        k1_m, meta_f32[7:8, :],
                         valid_mask, m_init, l_init, acc_init,
                     )
                     o_tile_ref[0:1, 0:g, :] = (
@@ -759,6 +945,7 @@ def int4_global_ragged_paged_attention(
     soft_cap: float | None = None,
     skip_kv_update: bool = False,
     bq_prefill: int = 32,
+    bkv_pages: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Run Per-Token Asymmetric INT4 Global Paged Attention on TPU."""
     m, num_q_heads, head_dim = queries.shape
@@ -769,9 +956,18 @@ def int4_global_ragged_paged_attention(
     m_q_pad = m + bq_prefill
     q_padded = jnp.pad(queries.astype(jnp.bfloat16), ((0, bq_prefill), (0, 0), (0, 0)))
 
-    new_packed, new_meta = quantize_and_pack_int4_kv(keys, values)
+    if skip_kv_update:
+        new_packed = jnp.zeros((PAGE_SIZE, HEAD_DIM), dtype=jnp.int16)
+        new_meta = jnp.zeros((META_ROWS, PAGE_SIZE), dtype=jnp.int16)
+    else:
+        new_packed, new_meta = quantize_and_pack_int4_kv(keys, values)
 
     has_tree = tree_ancestor_bits is not None
+    if bkv_pages is None:
+        if bq_prefill >= 64:
+            bkv_pages = 8
+        else:
+            bkv_pages = 4
     t_bits = (
         tree_ancestor_bits.reshape(-1).astype(jnp.int32)
         if has_tree
@@ -790,6 +986,7 @@ def int4_global_ragged_paged_attention(
         has_tree_mask=has_tree,
         skip_kv_update=skip_kv_update,
         bq_prefill=bq_prefill,
+        bkv_pages=bkv_pages,
     )
 
     out_shape = (
@@ -798,7 +995,7 @@ def int4_global_ragged_paged_attention(
     )
 
     scratch_shapes = (
-        pltpu.VMEM((2, PAGE_ROWS, HEAD_DIM), jnp.int16),
+        pltpu.VMEM((2, bkv_pages * PAGE_ROWS, HEAD_DIM), jnp.int16),
         pltpu.VMEM((PAGE_ROWS, HEAD_DIM), jnp.int16),
         pltpu.VMEM((2, PAGE_SIZE, HEAD_DIM), jnp.int16),
         pltpu.VMEM((2, META_ROWS, PAGE_SIZE), jnp.int16),
@@ -807,6 +1004,11 @@ def int4_global_ragged_paged_attention(
         pltpu.SemaphoreType.DMA((4,)),
     )
 
+    vmem_bytes = (
+        64 * 1024 * 1024
+        if (bq_prefill >= 128 or bkv_pages >= 8)
+        else 16 * 1024 * 1024
+    )
     out_padded, updated_kv_3d = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -827,7 +1029,7 @@ def int4_global_ragged_paged_attention(
         out_shape=out_shape,
         input_output_aliases={9: 1},
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=16 * 1024 * 1024,
+            vmem_limit_bytes=vmem_bytes,
         ),
     )(
         kv_lens.astype(jnp.int32),

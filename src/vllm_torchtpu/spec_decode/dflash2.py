@@ -401,19 +401,19 @@ class DFlash2Proposer(DFlashProposer):
         edges = self.draft_model.model.candidate_selector(
             candidate_ids, unary_logits, mask_hidden, anchor_ids
         )
-        _, confidences = selector_walk_with_confidence(edges, candidate_ids)
         tree = build_dflash2_tree(
             edges=edges,
             candidate_ids=candidate_ids,
             anchor_ids=anchor_ids,
             tree_size=tree_size,
         )
+        assert tree.linear_confidences is not None
         return (
             tree.token_ids,
             tree.parent_idx,
             tree.depth,
             tree.ancestor_bits,
-            confidences,
+            tree.linear_confidences,
         )
 
     def _draft_forward(

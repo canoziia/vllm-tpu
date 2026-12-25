@@ -499,7 +499,13 @@ def _pallas_rpa_kernel_default(
             int4_global_ragged_paged_attention,
         )
 
-        bq = 32 if query.shape[0] <= 32 else 64
+        m_q = int(query.shape[0])
+        if m_q <= 64:
+            bq, bkv_p = 32, 4
+        elif m_q <= 256:
+            bq, bkv_p = 64, 8
+        else:
+            bq, bkv_p = 128, 8
         out, new_kv = int4_global_ragged_paged_attention(
             query,
             key,
@@ -513,6 +519,7 @@ def _pallas_rpa_kernel_default(
             soft_cap=soft_cap,
             skip_kv_update=skip_kv_update,
             bq_prefill=bq,
+            bkv_pages=bkv_p,
         )
         return new_kv, out
 
@@ -630,6 +637,7 @@ def _pallas_rpa_kernel_tree(
             soft_cap=soft_cap,
             skip_kv_update=skip_kv_update,
             bq_prefill=32,
+            bkv_pages=4,
         )
         return new_kv, out
 

@@ -152,6 +152,10 @@ def select_tuned_config(
         acc_bf16 = (mode == "w4a8") and (not force_fp32)
         if n_groups in (8, 16, 26):
             g_blk = n_groups
+        elif n_groups == 78 and n_batch <= 128:
+            # Match load-time pre-packed [13, 8, 6656] scales on c=128 decode
+            # to eliminate 104 runtime scale reshape/pad copies and keep n_tiles=1.
+            g_blk = 6
         else:
             g_blk = _pick_groups_per_step(n_groups, max_groups=13)
         if n_out == 39936:
@@ -160,7 +164,7 @@ def select_tuned_config(
             target_bn = 2176 if n_batch <= 128 else 4352
         elif n_out == 6656:
             if n_groups > 16:
-                target_bn = 3328 if n_batch <= 128 else 6656
+                target_bn = 6656
             else:
                 target_bn = 1664 if n_batch <= 128 else 3328
         else:
@@ -445,12 +449,22 @@ def _pallas_unpack_perchannel_int8_swiglu(
 
 
 def _should_use_xla_prefill_mxu(orig_m: int, orig_n: int, orig_k: int) -> bool:
-    """Use Pallas-unpack + native XLA INT8 MXU GEMM on large compute-bound prefill."""
+    """Use Pallas-unpack + native XLA INT8 MXU GEMM on compute-bound prefill."""
     if os.environ.get("VLLM_TPU_FQ4_EXACT_PREFILL", "0") == "1":
         return False
-    # Crossover where native 1,768-TOPS XLA INT8 MXU + zero-ZP fusion beats
-    # per-group Pallas VPU rescaling (gate_up, down_proj, qkvg at M >= 4096).
-    return orig_m >= 4096 and (orig_n * orig_k) >= 50_000_000
+    # Measured TPU v6e-1 crossovers where native 1,836-TOPS XLA INT8 MXU beats
+    # per-group Pallas VPU rescaling:
+    #   - M >= 4096: all 4 decoder projections including o_proj (27.3M >= 20M)
+    #   - M >= 2048: wide-N projections (qkvg N=8704, gate_up N=39936)
+    #   - M >= 1024: gate_up SwiGLU (265.8M >= 200M)
+    nk = orig_n * orig_k
+    if orig_m >= 4096 and nk >= 20_000_000:
+        return True
+    if orig_m >= 2048 and nk >= 50_000_000 and orig_n >= 8192:
+        return True
+    if orig_m >= 1024 and nk >= 200_000_000:
+        return True
+    return False
 
 
 @jax.jit(
