@@ -31,10 +31,13 @@ MAX_NUM_SEQS="${MAX_NUM_SEQS:-128}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.85}"
 # Static KV budget in bytes (mirrors vllm-sm80's --kv-cache-memory). Pins exact
-# group_num_blocks=[21195, 384] (2,712,960 Global INT4 tokens = 20.7x 131K +
-# 384 SWA blocks = 11.70 GiB), skips profile_run, and keeps XLA compile cache
-# stable across restarts. Set to "" to fall back to GPU_MEMORY_UTILIZATION.
-KV_CACHE_MEMORY_BYTES="${KV_CACHE_MEMORY_BYTES:-12562776064}"
+# group_num_blocks=[22856, 384] (2,925,568 Global INT4 tokens = 22.32x 131K +
+# 384 SWA blocks = 12.40 GiB), skips profile_run, keeps XLA compile cache
+# stable across restarts, and holds <=30.68 / 31.24 GiB HBM under 122.7K cold
+# prefill + 1120px image + structured outputs. Set to "" to fall back to
+# GPU_MEMORY_UTILIZATION.
+KV_CACHE_MEMORY_BYTES="${KV_CACHE_MEMORY_BYTES:-13314398618}"
+STRUCTURED_OUTPUTS_CONFIG="${STRUCTURED_OUTPUTS_CONFIG:-{\"backend\":\"auto\",\"disable_any_whitespace\":false}}"
 LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY:-0}"
 
 # NHD achieves exact 2.0x INT8 KV compression for num_kv_heads=2, head_dim=128
@@ -118,6 +121,10 @@ ARGS=(
 
 if [[ -n "${KV_CACHE_MEMORY_BYTES}" ]]; then
   ARGS+=(--kv-cache-memory-bytes "${KV_CACHE_MEMORY_BYTES}")
+fi
+
+if [[ -n "${STRUCTURED_OUTPUTS_CONFIG}" ]]; then
+  ARGS+=(--structured-outputs-config "${STRUCTURED_OUTPUTS_CONFIG}")
 fi
 
 if [[ "${LANGUAGE_MODEL_ONLY}" == "1" ]]; then

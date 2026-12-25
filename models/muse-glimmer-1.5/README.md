@@ -36,13 +36,14 @@ Key environment variables supported by [`launch.sh`](launch.sh):
 | `VLLM_KV_CACHE_LAYOUT` | `NHD` | Exact 5D packed layout for `n_kv=2, hd=128` + `tp=1` draft compat |
 | `VLLM_TPU_INT8_KV_SCALES_PATH` | `models/muse-glimmer-1.5/int8_kv_scales.json` | Calibrated per-layer static INT8 K/V scales (used when `KV_CACHE_DTYPE=int8_swa_bf16`) |
 | `VLLM_TPU_DECOUPLED_SWA_POOL` | `1` | Decouples Global INT4 (`3.45 KiB/tok`) and bounded SWA-2048 into independent `BlockPool`s (zero padding layers) |
-| `VLLM_TPU_SWA_POOL_BLOCKS` | `384` | Bounded SWA-2048 block pool size (`2.76 GiB` for 44 SWA layers; remaining `8.94 GiB` inside `11.70 GiB` static KV dedicated to Global INT4 = **`2,712,960 tokens`**) |
+| `VLLM_TPU_SWA_POOL_BLOCKS` | `384` | Bounded SWA-2048 block pool size (`2.76 GiB` for 44 SWA layers; remaining `9.64 GiB` inside `12.40 GiB` static KV dedicated to Global INT4 = **`2,925,568 tokens`**) |
 | `VLLM_TPU_SPEC_MAX_CONCURRENCY` | `4` | Auto-disables DFlash2 above `c=4` (`draft_step_hbm_reserve=0.14 GiB`, zero-regression `c=128` decode) |
 | `NUM_SPEC_TOKENS` | `31` | Enables both linear `spec_k=15` and `T=32` Tree-DFlash2 zero-restart on the same live server |
-| `MAX_MODEL_LEN` | `131072` | Full 128K context supported directly in HBM (**`20.7×`** Global concurrency) |
+| `MAX_MODEL_LEN` | `131072` | Full 128K context supported directly in HBM (**`22.32×`** Global concurrency) |
 | `MAX_NUM_SEQS` | `128` | Single unified server for `c=1..4` DFlash2/Tree-DFlash2 and `c=8..128` high-concurrency decode |
 | `MAX_NUM_BATCHED_TOKENS` | `4096` | Prefill chunk ceiling (higher 8K/16K prefill throughput and `~0.9 GiB` lower peak HBM than `8192`) |
-| `KV_CACHE_MEMORY_BYTES` | `12562776064` | Static `11.70 GiB` KV budget (`group_num_blocks=[21195, 384]` = **`2,712,960` Global INT4 tokens [`20.7×` 131K]** + `384` SWA blocks); skips `profile_run` and locks XLA compile cache |
+| `KV_CACHE_MEMORY_BYTES` | `13314398618` | Static `12.40 GiB` KV budget (`group_num_blocks=[22856, 384]` = **`2,925,568` Global INT4 tokens [`22.32×` 131K]** + `384` SWA blocks); skips `profile_run`, locks XLA compile cache, and holds `<= 30.68 / 31.24 GiB` peak HBM under `122.7K` cold prefill + `1120px` image + `json_schema` |
+| `STRUCTURED_OUTPUTS_CONFIG` | `{"backend":"auto","disable_any_whitespace":false}` | Enables xgrammar/llguidance grammar-constrained decoding (`json_schema`, `json_object`, `regex`, `choice`) right after Muse's `to=user<\|message\|>` transition (with automatic Tree-DFlash2 → linear DFlash2 fallback) |
 | `VLLM_TPU_TREE_DFLASH2` | `0` | Global default for Tree-DFlash2 (overridable per request via `vllm_xargs`) |
 | `VLLM_TPU_FQ4_EXACT_PREFILL` | `0` | Force exact per-group Pallas W4A8 on `M >= 4096` prefill instead of the per-channel INT8 MXU path |
 | `VLLM_TPU_FQ4_W4A16` | `0` | Force target linears to W4A16 for A/B debugging against W4A8 |
