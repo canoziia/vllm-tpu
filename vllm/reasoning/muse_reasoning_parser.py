@@ -31,6 +31,8 @@ _TRAILING_RECIPIENT_RE = re.compile(r"to=(?P<recipient>[^\s<]+)\s*$")
 _FUNCTION_CALLS_OPEN = "<atem:function_calls>"
 _REASONING_OPEN = "to=self<|message|>"
 _ASSISTANT_TURN_OPEN = "<|start|>assistant"
+_USER_CHANNEL_OPEN_RE = re.compile(r"(?:^|[\s>])to=user<\|message\|>")
+_USER_CHANNEL_OPEN_END_RE = re.compile(r"(?:^|[\s>])to=user<\|message\|>$")
 # A channel header: ``to=<recipient><|message|>`` where recipient is ``self``
 # (reasoning), ``user`` (final answer) or ``<tool>[.<fn>]`` (tool call).
 _CHANNEL_HEADER_RE = re.compile(r"to=(?P<recipient>[^\s<]+)<\|message\|>")
@@ -160,6 +162,7 @@ class MuseReasoningParser(ReasoningParser):
         self._emitted_content: str = ""
         self._tool_handoff_done: bool = False
         self._marker_ids: tuple[int | None, set[int]] | None = None
+        self._so_marker_ids: tuple[int | None, int | None] | None = None
 
     def adjust_request(
         self, request: ChatCompletionRequest | ResponsesRequest
@@ -194,6 +197,77 @@ class MuseReasoningParser(ReasoningParser):
         self, input_ids: Sequence[int], delta_ids: Iterable[int]
     ) -> bool:
         return self.is_reasoning_end(list(input_ids))
+
+    def _get_so_marker_ids(self) -> tuple[int | None, int | None]:
+        if self._so_marker_ids is None:
+            vocab = self.vocab
+            self._so_marker_ids = (vocab.get("<|start|>"), vocab.get("<|message|>"))
+        return self._so_marker_ids
+
+    def is_reasoning_end_for_structured_output(
+        self, input_ids: Sequence[int]
+    ) -> bool:
+        """Whether structured-output grammar should constrain tokens from here.
+
+        Unlike `is_reasoning_end` (which stays False on `to=user` so
+        `DelegatingParser` keeps routing `to=user` content through this
+        parser instead of handing off to the tool parser), structured outputs
+        must activate as soon as the current assistant turn opens
+        `to=user<|message|>` — or immediately for non-chat raw prompts that
+        do not end in an open `<|start|>assistant` turn.
+        """
+        if not input_ids:
+            return True
+        start_id, _ = self._get_so_marker_ids()
+        if start_id is not None:
+            last_start = -1
+            for i in range(len(input_ids) - 1, -1, -1):
+                if input_ids[i] == start_id:
+                    last_start = i
+                    break
+            if last_start == -1:
+                return True
+            try:
+                turn_text = self.model_tokenizer.decode(list(input_ids[last_start:]))
+            except Exception:
+                return False
+            if not turn_text.startswith(_ASSISTANT_TURN_OPEN):
+                return True
+            after = turn_text[len(_ASSISTANT_TURN_OPEN) :]
+            return bool(_USER_CHANNEL_OPEN_RE.search(after))
+        try:
+            tail = self.model_tokenizer.decode(list(input_ids[-128:]))
+        except Exception:
+            return False
+        idx = tail.rfind(_ASSISTANT_TURN_OPEN)
+        if idx == -1:
+            return True
+        return bool(_USER_CHANNEL_OPEN_RE.search(tail[idx + len(_ASSISTANT_TURN_OPEN) :]))
+
+    def is_reasoning_end_for_structured_output_streaming(
+        self, input_ids: Sequence[int], delta_ids: Iterable[int]
+    ) -> bool:
+        """O(1) streaming check for `to=user<|message|>` channel transition."""
+        _, msg_id = self._get_so_marker_ids()
+        if msg_id is not None:
+            if msg_id not in delta_ids:
+                return False
+            n = len(input_ids)
+            tail_ids = [input_ids[i] for i in range(max(0, n - 16), n)]
+            try:
+                tail = self.model_tokenizer.decode(tail_ids)
+            except Exception:
+                return False
+            if tail_ids and tail_ids[-1] == msg_id:
+                return bool(_USER_CHANNEL_OPEN_END_RE.search(tail))
+            return bool(_USER_CHANNEL_OPEN_RE.search(_current_assistant_turn(tail)))
+        n = len(input_ids)
+        tail_ids = [input_ids[i] for i in range(max(0, n - 32), n)]
+        try:
+            tail = self.model_tokenizer.decode(tail_ids)
+        except Exception:
+            return False
+        return bool(_USER_CHANNEL_OPEN_RE.search(_current_assistant_turn(tail)))
 
     def extract_content_ids(self, input_ids: list[int]) -> list[int]:
         # Content-id slicing is unreliable for multi-token markers; the serving

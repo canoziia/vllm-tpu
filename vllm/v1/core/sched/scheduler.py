@@ -3573,6 +3573,7 @@ class Scheduler(SchedulerInterface):
         self._idle_step = None
         if self.num_spec_tokens > 0:
             from vllm.v1.core.sched.tpu_spec_control import (
+                RequestSpecControl,
                 default_tree_dflash2_enabled,
                 default_tree_size,
                 parse_request_spec_control,
@@ -3584,7 +3585,6 @@ class Scheduler(SchedulerInterface):
                 else None
             )
             ctrl = parse_request_spec_control(extra_args, self.num_spec_tokens)
-            request.tpu_spec_control = ctrl
 
             spec_cfg = self.vllm_config.speculative_config
             draft_linear_k = self.num_spec_tokens
@@ -3608,6 +3608,23 @@ class Scheduler(SchedulerInterface):
                 if ctrl.tree_dflash2 is None
                 else ctrl.tree_dflash2
             )
+            # Grammar bitmasks advance linearly along scheduled_spec_decode_tokens
+            # and trim_spec_tokens can shorten the draft list, so fall back from
+            # branching Tree-DFlash2 to linear DFlash2 for structured outputs.
+            if request.use_structured_output and use_tree:
+                use_tree = False
+                eff_k = (
+                    min(ctrl.spec_k, draft_linear_k)
+                    if ctrl.spec_k is not None
+                    else draft_linear_k
+                )
+                ctrl = RequestSpecControl(
+                    spec_k=eff_k,
+                    tree_dflash2=False,
+                    tree_size=ctrl.tree_size,
+                )
+            request.tpu_spec_control = ctrl
+
             if ctrl.spec_k is not None:
                 request.verification_draft_limit = ctrl.spec_k
             elif use_tree:

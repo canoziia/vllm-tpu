@@ -48,10 +48,7 @@ def parse_request_spec_control(
                 parameter="vllm_xargs.spec_k",
             )
         if max_spec_tokens > 0 and val > max_spec_tokens:
-            raise VLLMValidationError(
-                f"vllm_xargs.spec_k ({val}) exceeds configured num_speculative_tokens ({max_spec_tokens})",
-                parameter="vllm_xargs.spec_k",
-            )
+            val = max_spec_tokens
         spec_k = val
 
     tree_dflash2: bool | None = None
