@@ -164,12 +164,15 @@ def _make_int4_global_rpa_kernel(
         o_hbm_ref,              # [M_q_pad, 32, 128] bf16
         updated_kv_hbm_ref,     # [num_pages, 136, 128] int16 (aliased with kv_cache_hbm_ref)
         # VMEM scratch
-        page_x2_ref,            # [2, bkv_pages * 136, 128] int16 (double-buffered read)
+        page_x2_ref,            # [2, page_buf_pages * 136, 128] int16 (double-buffered read)
         upd_page_x2_ref,        # [2, 136, 128] int16 (double-buffered RMW page update)
         src_data_ref,           # [2, 128, 128] int16 (chunk0, chunk1 for update)
         src_meta_ref,           # [2, 8, 128] int16
         q_tile_ref,             # [q_tile_cap, 32, 128] bf16
         o_tile_ref,             # [q_tile_cap, 32, 128] bf16
+        acc_dec_ref,            # [8, 32, 128] f32 (batched decode accumulator)
+        m_dec_ref,              # [8, 32, 128] f32 (batched decode running max)
+        l_dec_ref,              # [8, 32, 128] f32 (batched decode running sum)
         # Semaphores
         dma_sems,               # [6] DMA semaphores
     ):
@@ -189,6 +192,7 @@ def _make_int4_global_rpa_kernel(
 
         # Indices for VREG masks
         row_iota = lax.broadcasted_iota(jnp.int32, (PAGE_SIZE, HEAD_DIM), 0)
+        row8_iota = lax.broadcasted_iota(jnp.int32, (8, HEAD_DIM), 0)
         lane_iota_meta = lax.broadcasted_iota(jnp.int32, (META_ROWS, PAGE_SIZE), 1)
         k_iota_128 = lax.broadcasted_iota(jnp.int32, (1, PAGE_SIZE), 1)
         k_iota_bkv = lax.broadcasted_iota(jnp.int32, (1, bkv_toks), 1)
@@ -482,21 +486,27 @@ def _make_int4_global_rpa_kernel(
             ).astype(jnp.bfloat16)
             return k0, v0, k1, v1
 
-        def _unpack_pages(sem_idx, n_pages: int):
+        def _unpack_pages(sem_idx, n_pages: int, page_offset: int = 0):
             # Use signed int32 (NOT uint32!) so int32->float32 lowers to a single
             # hardware VCVT instruction instead of 6-op unsigned emulation.
             # Masking with & 0xF clears the sign bit so values are exact [0..15].
+            base_row = page_offset * PAGE_ROWS
             if n_pages == 1:
-                data_i32 = page_x2_ref[sem_idx, 0:PAGE_SIZE, :].astype(jnp.int32)
+                data_i32 = page_x2_ref[
+                    sem_idx, base_row : base_row + PAGE_SIZE, :
+                ].astype(jnp.int32)
                 meta_f32 = pltpu.bitcast(
-                    page_x2_ref[sem_idx, PAGE_SIZE:PAGE_ROWS, :], jnp.bfloat16
+                    page_x2_ref[
+                        sem_idx, base_row + PAGE_SIZE : base_row + PAGE_ROWS, :
+                    ],
+                    jnp.bfloat16,
                 ).astype(jnp.float32)
             else:
                 data_i32 = jnp.concatenate(
                     [
                         page_x2_ref[
                             sem_idx,
-                            pi * PAGE_ROWS : pi * PAGE_ROWS + PAGE_SIZE,
+                            base_row + pi * PAGE_ROWS : base_row + pi * PAGE_ROWS + PAGE_SIZE,
                             :,
                         ].astype(jnp.int32)
                         for pi in range(n_pages)
@@ -508,7 +518,7 @@ def _make_int4_global_rpa_kernel(
                         pltpu.bitcast(
                             page_x2_ref[
                                 sem_idx,
-                                pi * PAGE_ROWS + PAGE_SIZE : (pi + 1) * PAGE_ROWS,
+                                base_row + pi * PAGE_ROWS + PAGE_SIZE : base_row + (pi + 1) * PAGE_ROWS,
                                 :,
                             ],
                             jnp.bfloat16,
@@ -940,18 +950,20 @@ def _make_int4_global_rpa_kernel(
             return None
 
         def _run_pipelined_batch_decode(n_dec):
-            """Cross-request pipelined batch decode for requests [0 .. n_dec).
+            """8-way batched-DMA cross-group pipelined decode for [0 .. n_dec).
 
-            Eliminates per-request synchronous DMA barriers across c=64/128:
-              1. Preloads shared chunk-0 packed KV [0:128] & meta [8, 128] ONCE
-                 (eliminating 127x redundant HBM reads per layer).
-              2. Loads all n_dec queries in ONE single DMA overlapped with
-                 double-buffered Phase-1 KV page updates.
-              3. Runs Phase-2 cross-request double-buffered attention (next
-                 request's block 0 prefetches while current request computes)
-                 and skips redundant clamped page DMAs when kv_len < bkv_toks.
-              4. Writes all n_dec outputs back to HBM in ONE single DMA.
+            Mirrors Google batched_rpa's concurrency model to hide TPU v6e's
+            ~700 ns HBM random-read latency across 8 requests per semaphore:
+              1. Preloads shared chunk-0 packed KV [0:128] & meta [8, 128] ONCE.
+              2. Loads all n_dec queries in ONE single DMA overlapped with Phase 1.
+              3. Phase 1: 8-way batched 8-row sub-tile RMW updates (16 groups for
+                 c=128 instead of 128 sequential stalls -> 8x fewer HBM waits).
+              4. Phase 2: 8-way batched adaptive 1P/2P/4P cross-group double-
+                 buffered attention (up to 32 pages in flight simultaneously!).
+              5. Writes all n_dec outputs back to HBM in ONE single DMA.
             """
+            b_dec = 8
+            n_grps = (n_dec + b_dec - 1) // b_dec
             q_flat_hbm = q_hbm_ref.reshape(q_hbm_ref.shape[0] * num_q_heads, HEAD_DIM)
             q_flat_vmem = q_tile_ref.reshape(q_tile_cap * num_q_heads, HEAD_DIM)
             o_flat_hbm = o_hbm_ref.reshape(o_hbm_ref.shape[0] * num_q_heads, HEAD_DIM)
@@ -965,7 +977,7 @@ def _make_int4_global_rpa_kernel(
             )
             q_all_copy.start()
 
-            # Phase 1: Double-buffered KV page updates using preloaded chunk 0
+            # Phase 1: 8-way batched double-buffered 8-row sub-tile RMW updates
             if not skip_kv_update:
                 d0_pre = pltpu.make_async_copy(
                     new_packed_hbm_ref.at[0:PAGE_SIZE, :],
@@ -980,224 +992,407 @@ def _make_int4_global_rpa_kernel(
                 d0_pre.start()
                 m0_pre.start()
 
-                def _phys_last(r_idx):
+                def _req_upd_addrs(r_idx):
                     kvl = jnp.maximum(kv_lens_ref[r_idx], 1)
                     p_last = (kvl - 1) // PAGE_SIZE
-                    return page_indices_ref[r_idx * pages_per_seq + p_last]
+                    phys = page_indices_ref[r_idx * pages_per_seq + p_last]
+                    row8 = (((kvl - 1) & (PAGE_SIZE - 1)) // 8) * 8
+                    return phys, row8
 
-                def _start_upd_rd(r_idx, slot):
-                    phys = _phys_last(r_idx)
-                    pltpu.make_async_copy(
-                        updated_kv_hbm_ref.at[phys, :, :],
-                        upd_page_x2_ref.at[slot],
-                        dma_sems.at[slot],
-                    ).start()
+                def _start_upd_grp_rd(g_idx, slot):
+                    r_base = g_idx * b_dec
+                    for bi in range(b_dec):
+                        r = r_base + bi
+                        v_off = bi * 16
 
-                def _wait_upd_rd(r_idx, slot):
-                    phys = _phys_last(r_idx)
-                    pltpu.make_async_copy(
-                        updated_kv_hbm_ref.at[phys, :, :],
-                        upd_page_x2_ref.at[slot],
-                        dma_sems.at[slot],
-                    ).wait()
+                        def _do_rd(r_=r, vo_=v_off):
+                            phys, row8 = _req_upd_addrs(r_)
+                            pltpu.make_async_copy(
+                                updated_kv_hbm_ref.at[phys, pl.ds(row8, 8), :],
+                                upd_page_x2_ref.at[slot, vo_ : vo_ + 8, :],
+                                dma_sems.at[slot],
+                            ).start()
+                            pltpu.make_async_copy(
+                                updated_kv_hbm_ref.at[phys, PAGE_SIZE:PAGE_ROWS, :],
+                                upd_page_x2_ref.at[slot, vo_ + 8 : vo_ + 16, :],
+                                dma_sems.at[slot],
+                            ).start()
 
-                def _start_upd_wb(r_idx, slot):
-                    phys = _phys_last(r_idx)
-                    pltpu.make_async_copy(
-                        upd_page_x2_ref.at[slot],
-                        updated_kv_hbm_ref.at[phys, :, :],
-                        dma_sems.at[2 + slot],
-                    ).start()
+                        lax.cond(r < n_dec, _do_rd, lambda: None)
 
-                def _wait_upd_wb(r_idx, slot):
-                    phys = _phys_last(r_idx)
-                    pltpu.make_async_copy(
-                        upd_page_x2_ref.at[slot],
-                        updated_kv_hbm_ref.at[phys, :, :],
-                        dma_sems.at[2 + slot],
-                    ).wait()
+                def _wait_upd_grp_rd(g_idx, slot):
+                    r_base = g_idx * b_dec
+                    for bi in range(b_dec):
+                        r = r_base + bi
+                        v_off = bi * 16
 
-                _start_upd_rd(0, 0)
+                        def _do_wt(r_=r, vo_=v_off):
+                            phys, row8 = _req_upd_addrs(r_)
+                            pltpu.make_async_copy(
+                                updated_kv_hbm_ref.at[phys, pl.ds(row8, 8), :],
+                                upd_page_x2_ref.at[slot, vo_ : vo_ + 8, :],
+                                dma_sems.at[slot],
+                            ).wait()
+                            pltpu.make_async_copy(
+                                updated_kv_hbm_ref.at[phys, PAGE_SIZE:PAGE_ROWS, :],
+                                upd_page_x2_ref.at[slot, vo_ + 8 : vo_ + 16, :],
+                                dma_sems.at[slot],
+                            ).wait()
+
+                        lax.cond(r < n_dec, _do_wt, lambda: None)
+
+                def _start_upd_grp_wb(g_idx, slot):
+                    r_base = g_idx * b_dec
+                    for bi in range(b_dec):
+                        r = r_base + bi
+                        v_off = bi * 16
+
+                        def _do_wb(r_=r, vo_=v_off):
+                            phys, row8 = _req_upd_addrs(r_)
+                            pltpu.make_async_copy(
+                                upd_page_x2_ref.at[slot, vo_ : vo_ + 8, :],
+                                updated_kv_hbm_ref.at[phys, pl.ds(row8, 8), :],
+                                dma_sems.at[2 + slot],
+                            ).start()
+                            pltpu.make_async_copy(
+                                upd_page_x2_ref.at[slot, vo_ + 8 : vo_ + 16, :],
+                                updated_kv_hbm_ref.at[phys, PAGE_SIZE:PAGE_ROWS, :],
+                                dma_sems.at[2 + slot],
+                            ).start()
+
+                        lax.cond(r < n_dec, _do_wb, lambda: None)
+
+                def _wait_upd_grp_wb(g_idx, slot):
+                    r_base = g_idx * b_dec
+                    for bi in range(b_dec):
+                        r = r_base + bi
+                        v_off = bi * 16
+
+                        def _do_ww(r_=r, vo_=v_off):
+                            phys, row8 = _req_upd_addrs(r_)
+                            pltpu.make_async_copy(
+                                upd_page_x2_ref.at[slot, vo_ : vo_ + 8, :],
+                                updated_kv_hbm_ref.at[phys, pl.ds(row8, 8), :],
+                                dma_sems.at[2 + slot],
+                            ).wait()
+                            pltpu.make_async_copy(
+                                upd_page_x2_ref.at[slot, vo_ + 8 : vo_ + 16, :],
+                                updated_kv_hbm_ref.at[phys, PAGE_SIZE:PAGE_ROWS, :],
+                                dma_sems.at[2 + slot],
+                            ).wait()
+
+                        lax.cond(r < n_dec, _do_ww, lambda: None)
+
+                _start_upd_grp_rd(0, 0)
                 d0_pre.wait()
                 m0_pre.wait()
-                src_d0 = src_data_ref[0]
                 src_m0 = src_meta_ref[0]
 
-                def _upd_body(r_idx, _):
-                    cur = r_idx & 1
+                def _upd_grp_body(g_idx, _):
+                    cur = g_idx & 1
                     nxt = cur ^ 1
 
-                    def _prefetch_next():
+                    def _pf_next():
                         lax.cond(
-                            r_idx >= 1,
-                            lambda: _wait_upd_wb(r_idx - 1, nxt),
+                            g_idx >= 1,
+                            lambda: _wait_upd_grp_wb(g_idx - 1, nxt),
                             lambda: None,
                         )
-                        _start_upd_rd(r_idx + 1, nxt)
+                        _start_upd_grp_rd(g_idx + 1, nxt)
 
-                    lax.cond(r_idx + 1 < n_dec, _prefetch_next, lambda: None)
-                    _wait_upd_rd(r_idx, cur)
+                    lax.cond(g_idx + 1 < n_grps, _pf_next, lambda: None)
+                    _wait_upd_grp_rd(g_idx, cur)
 
-                    kvl = kv_lens_ref[r_idx]
-                    q_st = cu_q_lens_ref[r_idx]
-                    dst_lo = (kvl - 1) & (PAGE_SIZE - 1)
-                    shift0 = (dst_lo - q_st) & (PAGE_SIZE - 1)
-                    old_d = upd_page_x2_ref[cur, 0:PAGE_SIZE, :]
-                    old_m = upd_page_x2_ref[cur, PAGE_SIZE:PAGE_ROWS, :]
-                    new_d = jnp.where(
-                        row_iota == dst_lo,
-                        pltpu.roll(src_d0, shift0, axis=0),
-                        old_d,
-                    )
-                    new_m = jnp.where(
-                        lane_iota_meta == dst_lo,
-                        pltpu.roll(src_m0, shift0, axis=1),
-                        old_m,
-                    )
-                    upd_page_x2_ref[cur, 0:PAGE_SIZE, :] = new_d
-                    upd_page_x2_ref[cur, PAGE_SIZE:PAGE_ROWS, :] = new_m
-                    _start_upd_wb(r_idx, cur)
+                    r_base = g_idx * b_dec
+                    for bi in range(b_dec):
+                        r = r_base + bi
+                        v_off = bi * 16
+
+                        def _merge_one(r_=r, vo_=v_off):
+                            kvl = kv_lens_ref[r_]
+                            q_st = cu_q_lens_ref[r_]
+                            dst_lo = (kvl - 1) & (PAGE_SIZE - 1)
+                            dst_sub = dst_lo & 7
+                            src_row8_base = (q_st // 8) * 8
+                            src_sub = q_st & 7
+                            shift_d8 = (dst_sub - src_sub) & 7
+                            shift_m = (dst_lo - q_st) & (PAGE_SIZE - 1)
+
+                            src_d8 = src_data_ref[0, pl.ds(src_row8_base, 8), :]
+                            old_d8 = upd_page_x2_ref[cur, vo_ : vo_ + 8, :]
+                            old_m = upd_page_x2_ref[cur, vo_ + 8 : vo_ + 16, :]
+                            upd_page_x2_ref[cur, vo_ : vo_ + 8, :] = jnp.where(
+                                row8_iota == dst_sub,
+                                pltpu.roll(src_d8, shift_d8, axis=0),
+                                old_d8,
+                            )
+                            upd_page_x2_ref[cur, vo_ + 8 : vo_ + 16, :] = jnp.where(
+                                lane_iota_meta == dst_lo,
+                                pltpu.roll(src_m0, shift_m, axis=1),
+                                old_m,
+                            )
+
+                        lax.cond(r < n_dec, _merge_one, lambda: None)
+
+                    _start_upd_grp_wb(g_idx, cur)
                     return None
 
-                lax.fori_loop(0, n_dec, _upd_body, None)
-                last_r = n_dec - 1
-                _wait_upd_wb(last_r, last_r & 1)
+                lax.fori_loop(0, n_grps, _upd_grp_body, None)
+                last_g = n_grps - 1
+                _wait_upd_grp_wb(last_g, last_g & 1)
                 lax.cond(
-                    n_dec >= 2,
-                    lambda: _wait_upd_wb(n_dec - 2, (n_dec - 2) & 1),
+                    n_grps >= 2,
+                    lambda: _wait_upd_grp_wb(n_grps - 2, (n_grps - 2) & 1),
                     lambda: None,
                 )
 
-            # Phase 2: Cross-request double-buffered multi-page decode attention
-            step_toks = bkv_pages * PAGE_SIZE
+            # Phase 2: 8-way batched cross-group double-buffered decode
+            n_pg_dec = min(bkv_pages, 4)
+            step_toks_d = n_pg_dec * PAGE_SIZE
+            k_iota_d = lax.broadcasted_iota(jnp.int32, (1, step_toks_d), 1)
 
-            def _start_dec_blk(r_idx, blk_i, sem_i):
-                n_pages_r = (jnp.maximum(kv_lens_ref[r_idx], 1) + PAGE_SIZE - 1) // PAGE_SIZE
-                p_base = blk_i * bkv_pages
-                for pi in range(bkv_pages):
-                    p = p_base + pi
-                    valid_p = p < n_pages_r
+            def _run_phase2_batched():
 
-                    def _do_cp(p_=p, pi_=pi):
-                        phys = page_indices_ref[r_idx * pages_per_seq + p_]
-                        pltpu.make_async_copy(
-                            updated_kv_hbm_ref.at[phys, :, :],
-                            page_x2_ref.at[sem_i, pl.ds(pi_ * PAGE_ROWS, PAGE_ROWS), :],
-                            dma_sems.at[sem_i],
-                        ).start()
+                def _start_grp_blk(g_idx, blk_i, sem_i):
+                    r_base = g_idx * b_dec
+                    p_base = blk_i * n_pg_dec
+                    for bi in range(b_dec):
+                        r = r_base + bi
+                        r_safe = jnp.minimum(r, n_dec - 1)
+                        n_pages_r = (
+                            jnp.maximum(kv_lens_ref[r_safe], 1) + PAGE_SIZE - 1
+                        ) // PAGE_SIZE
+                        for pi in range(n_pg_dec):
+                            p = p_base + pi
+                            valid_p = (r < n_dec) & (p < n_pages_r)
+                            dst_row = (bi * n_pg_dec + pi) * PAGE_ROWS
 
-                    lax.cond(valid_p, _do_cp, lambda: None)
+                            def _do_cp(r_=r_safe, p_=p, dr_=dst_row):
+                                phys = page_indices_ref[r_ * pages_per_seq + p_]
+                                pltpu.make_async_copy(
+                                    updated_kv_hbm_ref.at[phys, :, :],
+                                    page_x2_ref.at[sem_i, dr_ : dr_ + PAGE_ROWS, :],
+                                    dma_sems.at[sem_i],
+                                ).start()
 
-            def _wait_dec_blk(r_idx, blk_i, sem_i):
-                n_pages_r = (jnp.maximum(kv_lens_ref[r_idx], 1) + PAGE_SIZE - 1) // PAGE_SIZE
-                p_base = blk_i * bkv_pages
-                for pi in range(bkv_pages):
-                    p = p_base + pi
-                    valid_p = p < n_pages_r
+                            lax.cond(valid_p, _do_cp, lambda: None)
 
-                    def _do_wt(p_=p, pi_=pi):
-                        phys = page_indices_ref[r_idx * pages_per_seq + p_]
-                        pltpu.make_async_copy(
-                            updated_kv_hbm_ref.at[phys, :, :],
-                            page_x2_ref.at[sem_i, pl.ds(pi_ * PAGE_ROWS, PAGE_ROWS), :],
-                            dma_sems.at[sem_i],
-                        ).wait()
+                def _wait_grp_blk(g_idx, blk_i, sem_i):
+                    r_base = g_idx * b_dec
+                    p_base = blk_i * n_pg_dec
+                    for bi in range(b_dec):
+                        r = r_base + bi
+                        r_safe = jnp.minimum(r, n_dec - 1)
+                        n_pages_r = (
+                            jnp.maximum(kv_lens_ref[r_safe], 1) + PAGE_SIZE - 1
+                        ) // PAGE_SIZE
+                        for pi in range(n_pg_dec):
+                            p = p_base + pi
+                            valid_p = (r < n_dec) & (p < n_pages_r)
+                            dst_row = (bi * n_pg_dec + pi) * PAGE_ROWS
 
-                    lax.cond(valid_p, _do_wt, lambda: None)
+                            def _do_wt(r_=r_safe, p_=p, dr_=dst_row):
+                                phys = page_indices_ref[r_ * pages_per_seq + p_]
+                                pltpu.make_async_copy(
+                                    updated_kv_hbm_ref.at[phys, :, :],
+                                    page_x2_ref.at[sem_i, dr_ : dr_ + PAGE_ROWS, :],
+                                    dma_sems.at[sem_i],
+                                ).wait()
 
-            # Start prefetching request 0's block 0 before waiting Q!
-            _start_dec_blk(0, 0, 0)
-            q_all_copy.wait()
+                            lax.cond(valid_p, _do_wt, lambda: None)
 
-            def _dec_req_body(r_idx, cur_sem):
-                kvl = kv_lens_ref[r_idx]
-                n_pages_r = (jnp.maximum(kvl, 1) + PAGE_SIZE - 1) // PAGE_SIZE
-                n_blks_r = (n_pages_r + bkv_pages - 1) // bkv_pages
-                n_full_r = jnp.minimum(n_blks_r, kvl // step_toks)
+                _start_grp_blk(0, 0, 0)
+                q_all_copy.wait()
 
-                q_r = q_tile_ref[r_idx, :, :]  # [32, 128]
-                q0 = q_r[0:g, :]
-                q1 = q_r[g : 2 * g, :]
-                q0_sum = jnp.sum(q0.astype(jnp.float32), axis=-1, keepdims=True)
-                q1_sum = jnp.sum(q1.astype(jnp.float32), axis=-1, keepdims=True)
+                def _grp_body(g_idx, cur_sem):
+                    r_base = g_idx * b_dec
+                    max_kvl_g = jnp.int32(1)
+                    for bi in range(b_dec):
+                        r = r_base + bi
+                        r_safe = jnp.minimum(r, n_dec - 1)
+                        kvl_i = jnp.where(r < n_dec, kv_lens_ref[r_safe], jnp.int32(0))
+                        max_kvl_g = jnp.maximum(max_kvl_g, kvl_i)
+                    max_pages_g = (max_kvl_g + PAGE_SIZE - 1) // PAGE_SIZE
+                    n_blks_g = (max_pages_g + n_pg_dec - 1) // n_pg_dec
 
-                m0 = jnp.full((g, 1), -jnp.inf, dtype=jnp.float32)
-                l0 = jnp.zeros((g, 1), dtype=jnp.float32)
-                acc0 = jnp.zeros((g, HEAD_DIM), dtype=jnp.float32)
-                m1 = jnp.full((g, 1), -jnp.inf, dtype=jnp.float32)
-                l1 = jnp.zeros((g, 1), dtype=jnp.float32)
-                acc1 = jnp.zeros((g, HEAD_DIM), dtype=jnp.float32)
+                    # Initialize per-request accumulators in VMEM for multi-block groups
+                    def _init_acc():
+                        for bi in range(b_dec):
+                            m_dec_ref[bi, :, :] = jnp.full(
+                                (num_q_heads, HEAD_DIM), -jnp.inf, dtype=jnp.float32
+                            )
+                            l_dec_ref[bi, :, :] = jnp.zeros(
+                                (num_q_heads, HEAD_DIM), dtype=jnp.float32
+                            )
+                            acc_dec_ref[bi, :, :] = jnp.zeros(
+                                (num_q_heads, HEAD_DIM), dtype=jnp.float32
+                            )
 
-                def _step_blk(bi, carry, use_mask: bool):
-                    m0_c, l0_c, acc0_c, m1_c, l1_c, acc1_c, sem_c = carry
-                    nxt_sem = sem_c ^ 1
-                    has_nxt_blk = (bi + 1) < n_blks_r
-                    has_nxt_req = (r_idx + 1) < n_dec
-
-                    def _pf_next_req():
+                    def _single_blk_grp():
+                        # Fast path: entire group fits in 1 block (kv <= 128/256/512)!
+                        # Zero VMEM acc round-trips; directly writes o_tile_ref!
+                        nxt_sem = cur_sem ^ 1
                         lax.cond(
-                            has_nxt_req,
-                            lambda: _start_dec_blk(r_idx + 1, 0, nxt_sem),
+                            g_idx + 1 < n_grps,
+                            lambda: _start_grp_blk(g_idx + 1, 0, nxt_sem),
                             lambda: None,
                         )
+                        _wait_grp_blk(g_idx, 0, cur_sem)
 
-                    lax.cond(
-                        has_nxt_blk,
-                        lambda: _start_dec_blk(r_idx, bi + 1, nxt_sem),
-                        _pf_next_req,
-                    )
-                    _wait_dec_blk(r_idx, bi, sem_c)
+                        m_init = jnp.full((g, 1), -jnp.inf, dtype=jnp.float32)
+                        l_init = jnp.zeros((g, 1), dtype=jnp.float32)
+                        acc_init = jnp.zeros((g, HEAD_DIM), dtype=jnp.float32)
 
-                    qk0, qv0, qk1, qv1, meta_f32 = _unpack_pages(sem_c, bkv_pages)
-                    if soft_cap_py is None:
-                        k0_s = meta_f32[0:1, :] * sm_scale_log2e_f32
-                        k1_s = meta_f32[2:3, :] * sm_scale_log2e_f32
-                        k0_m = meta_f32[4:5, :] * sm_scale_log2e_f32
-                        k1_m = meta_f32[6:7, :] * sm_scale_log2e_f32
-                    else:
-                        k0_s = meta_f32[0:1, :]
-                        k1_s = meta_f32[2:3, :]
-                        k0_m = meta_f32[4:5, :]
-                        k1_m = meta_f32[6:7, :]
+                        for bi in range(b_dec):
+                            r = r_base + bi
+                            r_safe = jnp.minimum(r, n_dec - 1)
+                            kvl = jnp.where(r < n_dec, kv_lens_ref[r_safe], jnp.int32(0))
+                            q_r = q_tile_ref[r_safe, :, :]
+                            q0 = q_r[0:g, :]
+                            q1 = q_r[g : 2 * g, :]
+                            q0_sum = jnp.sum(q0.astype(jnp.float32), axis=-1, keepdims=True)
+                            q1_sum = jnp.sum(q1.astype(jnp.float32), axis=-1, keepdims=True)
+                            qk0, qv0, qk1, qv1, meta_f32 = _unpack_pages(
+                                cur_sem, n_pg_dec, page_offset=bi * n_pg_dec
+                            )
+                            if soft_cap_py is None:
+                                k0_s = meta_f32[0:1, :] * sm_scale_log2e_f32
+                                k1_s = meta_f32[2:3, :] * sm_scale_log2e_f32
+                                k0_m = meta_f32[4:5, :] * sm_scale_log2e_f32
+                                k1_m = meta_f32[6:7, :] * sm_scale_log2e_f32
+                            else:
+                                k0_s = meta_f32[0:1, :]
+                                k1_s = meta_f32[2:3, :]
+                                k0_m = meta_f32[4:5, :]
+                                k1_m = meta_f32[6:7, :]
+                            vm = jnp.broadcast_to(k_iota_d < kvl, (g, step_toks_d))
+                            _, l0, acc0 = _flash_step_head(
+                                q0, q0_sum, qk0, qv0, k0_s, meta_f32[1:2, :],
+                                k0_m, meta_f32[5:6, :], vm, m_init, l_init, acc_init,
+                            )
+                            _, l1, acc1 = _flash_step_head(
+                                q1, q1_sum, qk1, qv1, k1_s, meta_f32[3:4, :],
+                                k1_m, meta_f32[7:8, :], vm, m_init, l_init, acc_init,
+                            )
 
-                    if use_mask:
-                        k_pos = bi * step_toks + k_iota_bkv
-                        vm = jnp.broadcast_to(k_pos < kvl, (g, step_toks))
-                    else:
-                        vm = None
+                            def _st_o(r_=r_safe, a0_=acc0, l0_=l0, a1_=acc1, l1_=l1):
+                                o_tile_ref[r_, 0:g, :] = (
+                                    a0_ / jnp.maximum(l0_, 1e-12)
+                                ).astype(jnp.bfloat16)
+                                o_tile_ref[r_, g : 2 * g, :] = (
+                                    a1_ / jnp.maximum(l1_, 1e-12)
+                                ).astype(jnp.bfloat16)
 
-                    m0_c, l0_c, acc0_c = _flash_step_head(
-                        q0, q0_sum, qk0, qv0, k0_s, meta_f32[1:2, :],
-                        k0_m, meta_f32[5:6, :], vm, m0_c, l0_c, acc0_c,
-                    )
-                    m1_c, l1_c, acc1_c = _flash_step_head(
-                        q1, q1_sum, qk1, qv1, k1_s, meta_f32[3:4, :],
-                        k1_m, meta_f32[7:8, :], vm, m1_c, l1_c, acc1_c,
-                    )
-                    return m0_c, l0_c, acc0_c, m1_c, l1_c, acc1_c, nxt_sem
+                            lax.cond(r < n_dec, _st_o, lambda: None)
+                        return nxt_sem
 
-                carry = lax.fori_loop(
-                    0,
-                    n_full_r,
-                    lambda bi, c: _step_blk(bi, c, False),
-                    (m0, l0, acc0, m1, l1, acc1, cur_sem),
-                )
-                m0, l0, acc0, m1, l1, acc1, cur_sem = lax.fori_loop(
-                    n_full_r,
-                    n_blks_r,
-                    lambda bi, c: _step_blk(bi, c, True),
-                    carry,
-                )
+                    def _multi_blk_grp():
+                        _init_acc()
 
-                o_tile_ref[r_idx, 0:g, :] = (
-                    acc0 / jnp.maximum(l0, 1e-12)
-                ).astype(jnp.bfloat16)
-                o_tile_ref[r_idx, g : 2 * g, :] = (
-                    acc1 / jnp.maximum(l1, 1e-12)
-                ).astype(jnp.bfloat16)
-                return cur_sem
+                        def _blk_body(blk_i, sem_c):
+                            nxt_sem = sem_c ^ 1
+                            has_nxt_blk = (blk_i + 1) < n_blks_g
+                            has_nxt_grp = (g_idx + 1) < n_grps
 
-            lax.fori_loop(0, n_dec, _dec_req_body, jnp.int32(0))
+                            def _pf_next_grp():
+                                lax.cond(
+                                    has_nxt_grp,
+                                    lambda: _start_grp_blk(g_idx + 1, 0, nxt_sem),
+                                    lambda: None,
+                                )
+
+                            lax.cond(
+                                has_nxt_blk,
+                                lambda: _start_grp_blk(g_idx, blk_i + 1, nxt_sem),
+                                _pf_next_grp,
+                            )
+                            _wait_grp_blk(g_idx, blk_i, sem_c)
+
+                            k_pos = blk_i * step_toks_d + k_iota_d
+                            for bi in range(b_dec):
+                                r = r_base + bi
+                                r_safe = jnp.minimum(r, n_dec - 1)
+                                kvl = jnp.where(
+                                    r < n_dec, kv_lens_ref[r_safe], jnp.int32(0)
+                                )
+                                q_r = q_tile_ref[r_safe, :, :]
+                                q0 = q_r[0:g, :]
+                                q1 = q_r[g : 2 * g, :]
+                                q0_sum = jnp.sum(
+                                    q0.astype(jnp.float32), axis=-1, keepdims=True
+                                )
+                                q1_sum = jnp.sum(
+                                    q1.astype(jnp.float32), axis=-1, keepdims=True
+                                )
+                                qk0, qv0, qk1, qv1, meta_f32 = _unpack_pages(
+                                    sem_c, n_pg_dec, page_offset=bi * n_pg_dec
+                                )
+                                if soft_cap_py is None:
+                                    k0_s = meta_f32[0:1, :] * sm_scale_log2e_f32
+                                    k1_s = meta_f32[2:3, :] * sm_scale_log2e_f32
+                                    k0_m = meta_f32[4:5, :] * sm_scale_log2e_f32
+                                    k1_m = meta_f32[6:7, :] * sm_scale_log2e_f32
+                                else:
+                                    k0_s = meta_f32[0:1, :]
+                                    k1_s = meta_f32[2:3, :]
+                                    k0_m = meta_f32[4:5, :]
+                                    k1_m = meta_f32[6:7, :]
+                                vm = jnp.broadcast_to(k_pos < kvl, (g, step_toks_d))
+
+                                m0_c = m_dec_ref[bi, 0:g, 0:1]
+                                l0_c = l_dec_ref[bi, 0:g, 0:1]
+                                acc0_c = acc_dec_ref[bi, 0:g, :]
+                                m1_c = m_dec_ref[bi, g : 2 * g, 0:1]
+                                l1_c = l_dec_ref[bi, g : 2 * g, 0:1]
+                                acc1_c = acc_dec_ref[bi, g : 2 * g, :]
+
+                                m0_n, l0_n, acc0_n = _flash_step_head(
+                                    q0, q0_sum, qk0, qv0, k0_s, meta_f32[1:2, :],
+                                    k0_m, meta_f32[5:6, :], vm, m0_c, l0_c, acc0_c,
+                                )
+                                m1_n, l1_n, acc1_n = _flash_step_head(
+                                    q1, q1_sum, qk1, qv1, k1_s, meta_f32[3:4, :],
+                                    k1_m, meta_f32[7:8, :], vm, m1_c, l1_c, acc1_c,
+                                )
+                                m_dec_ref[bi, 0:g, :] = jnp.broadcast_to(
+                                    m0_n, (g, HEAD_DIM)
+                                )
+                                l_dec_ref[bi, 0:g, :] = jnp.broadcast_to(
+                                    l0_n, (g, HEAD_DIM)
+                                )
+                                acc_dec_ref[bi, 0:g, :] = acc0_n
+                                m_dec_ref[bi, g : 2 * g, :] = jnp.broadcast_to(
+                                    m1_n, (g, HEAD_DIM)
+                                )
+                                l_dec_ref[bi, g : 2 * g, :] = jnp.broadcast_to(
+                                    l1_n, (g, HEAD_DIM)
+                                )
+                                acc_dec_ref[bi, g : 2 * g, :] = acc1_n
+                            return nxt_sem
+
+                        end_sem = lax.fori_loop(0, n_blks_g, _blk_body, cur_sem)
+                        for bi in range(b_dec):
+                            r = r_base + bi
+                            r_safe = jnp.minimum(r, n_dec - 1)
+
+                            def _st_fin(r_=r_safe, bi_=bi):
+                                o_tile_ref[r_, 0:g, :] = (
+                                    acc_dec_ref[bi_, 0:g, :]
+                                    / jnp.maximum(l_dec_ref[bi_, 0:g, 0:1], 1e-12)
+                                ).astype(jnp.bfloat16)
+                                o_tile_ref[r_, g : 2 * g, :] = (
+                                    acc_dec_ref[bi_, g : 2 * g, :]
+                                    / jnp.maximum(l_dec_ref[bi_, g : 2 * g, 0:1], 1e-12)
+                                ).astype(jnp.bfloat16)
+
+                            lax.cond(r < n_dec, _st_fin, lambda: None)
+                        return end_sem
+
+                    return lax.cond(n_blks_g == 1, _single_blk_grp, _multi_blk_grp)
+
+                lax.fori_loop(0, n_grps, _grp_body, jnp.int32(0))
+
+            _run_phase2_batched()
 
             # Write all n_dec outputs back to HBM in ONE single DMA!
             o_all_copy = pltpu.make_async_copy(
@@ -1298,19 +1493,25 @@ def int4_global_ragged_paged_attention(
     )
 
     q_tile_cap = max(bq_prefill, min(m, PAGE_SIZE)) if not has_tree else bq_prefill
+    page_buf_pages = (
+        max(bkv_pages, 8 * min(bkv_pages, 4)) if not has_tree else bkv_pages
+    )
     scratch_shapes = (
-        pltpu.VMEM((2, bkv_pages * PAGE_ROWS, HEAD_DIM), jnp.int16),
+        pltpu.VMEM((2, page_buf_pages * PAGE_ROWS, HEAD_DIM), jnp.int16),
         pltpu.VMEM((2, PAGE_ROWS, HEAD_DIM), jnp.int16),
         pltpu.VMEM((2, PAGE_SIZE, HEAD_DIM), jnp.int16),
         pltpu.VMEM((2, META_ROWS, PAGE_SIZE), jnp.int16),
         pltpu.VMEM((q_tile_cap, num_q_heads, head_dim), jnp.bfloat16),
         pltpu.VMEM((q_tile_cap, num_q_heads, head_dim), jnp.bfloat16),
+        pltpu.VMEM((8, num_q_heads, head_dim), jnp.float32),
+        pltpu.VMEM((8, num_q_heads, head_dim), jnp.float32),
+        pltpu.VMEM((8, num_q_heads, head_dim), jnp.float32),
         pltpu.SemaphoreType.DMA((6,)),
     )
 
     vmem_bytes = (
         64 * 1024 * 1024
-        if (q_tile_cap >= 128 or bkv_pages >= 8)
+        if (q_tile_cap >= 128 or bkv_pages >= 8 or page_buf_pages >= 16)
         else 16 * 1024 * 1024
     )
     out_padded, updated_kv_3d = pl.pallas_call(
