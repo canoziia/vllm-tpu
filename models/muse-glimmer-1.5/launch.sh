@@ -28,8 +28,13 @@ NUM_SPEC_TOKENS="${NUM_SPEC_TOKENS:-31}"
 # MAX_NUM_SEQS=128 runs both low-concurrency DFlash2/Tree-DFlash2 and zero-regression
 # 128-way high-concurrency decode in one server (~2.2M+ Global INT4 tokens!).
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-128}"
-MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
+MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.85}"
+# Static KV budget in bytes (mirrors vllm-sm80's --kv-cache-memory). Pins exact
+# group_num_blocks=[21195, 384] (2,712,960 Global INT4 tokens = 20.7x 131K +
+# 384 SWA blocks = 11.70 GiB), skips profile_run, and keeps XLA compile cache
+# stable across restarts. Set to "" to fall back to GPU_MEMORY_UTILIZATION.
+KV_CACHE_MEMORY_BYTES="${KV_CACHE_MEMORY_BYTES:-12562776064}"
 LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY:-0}"
 
 # NHD achieves exact 2.0x INT8 KV compression for num_kv_heads=2, head_dim=128
@@ -61,6 +66,7 @@ fi
 
 export VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-NHD}"
 export VLLM_TPU_OFFLOAD_VISION="${VLLM_TPU_OFFLOAD_VISION:-1}"
+export VLLM_TPU_VISION_ON_CPU="${VLLM_TPU_VISION_ON_CPU:-1}"
 export VLLM_TPU_DECOUPLED_SWA_POOL="${VLLM_TPU_DECOUPLED_SWA_POOL:-1}"
 export VLLM_TPU_SWA_POOL_BLOCKS="${VLLM_TPU_SWA_POOL_BLOCKS:-384}"
 export VLLM_TPU_DRAFT_SWA_POOL_BLOCKS="${VLLM_TPU_DRAFT_SWA_POOL_BLOCKS:-208}"
@@ -68,6 +74,7 @@ export VLLM_TPU_SPEC_MAX_CONCURRENCY="${VLLM_TPU_SPEC_MAX_CONCURRENCY:-4}"
 export VLLM_TPU_HYBRID_BATCHED_RPA="${VLLM_TPU_HYBRID_BATCHED_RPA:-1}"
 export VLLM_TPU_BATCHED_RPA_DECODE_MAX_BKV_SZ="${VLLM_TPU_BATCHED_RPA_DECODE_MAX_BKV_SZ:-512}"
 export VLLM_TPU_FQ4_FUSED_SWIGLU="${VLLM_TPU_FQ4_FUSED_SWIGLU:-1}"
+export VLLM_TPU_FQ4_FUSED_MLP_PREFILL="${VLLM_TPU_FQ4_FUSED_MLP_PREFILL:-0}"
 export VLLM_TPU_TREE_DFLASH2="${VLLM_TPU_TREE_DFLASH2:-0}"
 export VLLM_TPU_TREE_SIZE="${VLLM_TPU_TREE_SIZE:-32}"
 export VLLM_TPU_INT8_KV_K_SCALE="${VLLM_TPU_INT8_KV_K_SCALE:-0.0625}"
@@ -79,6 +86,15 @@ if [[ -z "${VLLM_TPU_INT8_KV_SCALES_PATH:-}" && -f "${SCRIPT_DIR}/int8_kv_scales
 fi
 
 VLLM_BIN="${VLLM_BIN:-$(if [[ -x /content/venv/bin/vllm ]]; then echo /content/venv/bin/vllm; else echo vllm; fi)}"
+
+# Build compile_sizes dynamically up to MAX_NUM_BATCHED_TOKENS (e.g. 4096 or 8192).
+COMPILE_SIZES_LIST=()
+for sz in 8 16 32 64 128 256 512 1024 2048 4096 8192; do
+  if (( sz <= MAX_NUM_BATCHED_TOKENS )); then
+    COMPILE_SIZES_LIST+=("${sz}")
+  fi
+done
+COMPILE_SIZES_CSV="$(IFS=,; echo "${COMPILE_SIZES_LIST[*]}")"
 
 ARGS=(
   "${VLLM_BIN}" serve "${MODEL_PATH}"
@@ -93,12 +109,16 @@ ARGS=(
   --max-num-seqs "${MAX_NUM_SEQS}"
   --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS}"
   --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION}"
-  --compilation-config '{"compile_sizes":[8,16,32,64,128,256,512,1024,2048,4096,8192]}'
+  --compilation-config "{\"compile_sizes\":[${COMPILE_SIZES_CSV}]}"
   --enable-prefix-caching
   --enable-auto-tool-choice
   --tool-call-parser muse_glimmer
   --reasoning-parser muse_glimmer
 )
+
+if [[ -n "${KV_CACHE_MEMORY_BYTES}" ]]; then
+  ARGS+=(--kv-cache-memory-bytes "${KV_CACHE_MEMORY_BYTES}")
+fi
 
 if [[ "${LANGUAGE_MODEL_ONLY}" == "1" ]]; then
   ARGS+=(--language-model-only)

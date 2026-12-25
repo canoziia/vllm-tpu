@@ -34,13 +34,17 @@ PY="${VENV_DIR}/bin/python"
 echo "=== [2/6] Preparing patched vllm & vllm-torchtpu source trees ==="
 git config --global --add safe.directory '*'
 mkdir -p "${REPO_ROOT}/src"
-if [[ ! -d "${VLLM_DIR}/.git" ]]; then
-  git clone --filter=blob:none --no-checkout "${VLLM_UPSTREAM_URL}" "${VLLM_DIR}"
-  git -C "${VLLM_DIR}" checkout "${VLLM_UPSTREAM_SHA}"
+if [[ ! -f "${VLLM_DIR}/pyproject.toml" ]]; then
+  rm -rf "${VLLM_DIR}"
+  mkdir -p "${VLLM_DIR}"
+  curl -fsSL --retry 3 "${VLLM_UPSTREAM_URL%.git}/archive/${VLLM_UPSTREAM_SHA}.tar.gz" \
+    | tar -xz --strip-components=1 -C "${VLLM_DIR}"
 fi
-if [[ ! -d "${TORCHTPU_DIR}/.git" ]]; then
-  git clone --filter=blob:none --no-checkout "${TORCHTPU_UPSTREAM_URL}" "${TORCHTPU_DIR}"
-  git -C "${TORCHTPU_DIR}" checkout "${TORCHTPU_UPSTREAM_SHA}"
+if [[ ! -f "${TORCHTPU_DIR}/pyproject.toml" ]]; then
+  rm -rf "${TORCHTPU_DIR}"
+  mkdir -p "${TORCHTPU_DIR}"
+  curl -fsSL --retry 3 "${TORCHTPU_UPSTREAM_URL%.git}/archive/${TORCHTPU_UPSTREAM_SHA}.tar.gz" \
+    | tar -xz --strip-components=1 -C "${TORCHTPU_DIR}"
 fi
 
 if [[ -d "${REPO_ROOT}/patches/vllm" ]]; then
@@ -76,10 +80,23 @@ uv pip install --python "${PY}" --no-cache-dir \
   --extra-index-url https://download.pytorch.org/whl/cpu \
   -r "${VLLM_DIR}/requirements/common.txt"
 
-VLLM_TARGET_DEVICE=tpu uv pip install --python "${PY}" --no-build-isolation --no-deps -e "${VLLM_DIR}"
-uv pip install --python "${PY}" --no-build-isolation --no-deps -e "${TORCHTPU_DIR}"
+SETUPTOOLS_SCM_PRETEND_VERSION=0.19.0.dev0 VLLM_TARGET_DEVICE=tpu \
+  uv pip install --python "${PY}" --no-build-isolation --no-deps -e "${VLLM_DIR}"
+SETUPTOOLS_SCM_PRETEND_VERSION=0.1.0.dev0 \
+  uv pip install --python "${PY}" --no-build-isolation --no-deps -e "${TORCHTPU_DIR}"
 
 echo "=== [5/6] Checking TPU JAX + TorchTPU + vLLM plugin visibility ==="
+if [[ -z "${VBAR_CONTROL_SERVICE_URL:-}" && -r /proc/1/environ ]]; then
+  while IFS='=' read -r k v; do
+    case "$k" in
+      TPU_*|PJRT_*|VBAR_*|SLICE_BUILDER_*|XRT_*|LIBTPU_*)
+        [[ -z "${!k:-}" ]] && export "${k}=${v}"
+        ;;
+    esac
+  done < <(tr '\0' '\n' < /proc/1/environ)
+fi
+export PJRT_DEVICE="${PJRT_DEVICE:-TPU}"
+export TPU_SKIP_MDS_QUERY="${TPU_SKIP_MDS_QUERY:-1}"
 "${PY}" - << 'PY'
 import jax, torch, torch_tpu, vllm
 from vllm.platforms import current_platform

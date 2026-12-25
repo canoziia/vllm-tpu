@@ -4,8 +4,8 @@ All measurements below were collected live on **Google Colab TPU v6e-1 (Trillium
 - Fused single-graph `@support_torch_compile` 52-layer backbone (`subgraph_0`, 11 token buckets `[8..8192]`)
 - Custom Pallas TPU K-major interleaved `XOR 0x88` + `pltpu.bitcast(int4)->int8` W4A8/W4A16 kernels (in-kernel activation quantization, MXU zero-point matmul, load-time 3D scale pre-packing)
 - Pallas per-channel INT8 unpack + native XLA **1,836-TOPS INT8 MXU** prefill path for `M >= 4096`
-- On-demand static-bucketed zero-D2H CPU Vision Offload (`VLLM_TPU_OFFLOAD_VISION=1`, `0 B` permanent HBM, `+3.66 GiB` reclaimed, `4.6–6.0s` arbitrary unseen resolutions, `0.15s` MM cache hit, flat HBM)
-- Hybrid mixed-precision KV cache: **`--kv-cache-dtype int4_swa_bf16`** (13 Global NoPE Per-Token Asymmetric INT4 @ **`3,536 B/tok` = `3.45 KiB/tok`** + 39 SWA-2048 BF16, decoupled HMA pools → **`2,405,248` Global tokens** at `util=0.85` / `2,689,792` at `util=0.88`)
+- Pure-CPU 0-HBM Vision execution (`VLLM_TPU_OFFLOAD_VISION=1`, `VLLM_TPU_VISION_ON_CPU=1`, `0.000 GiB` TPU HBM, `0.53–3.27s` for 224–672px on 22-thread `avx512_bf16`, zero XLA compiles) + static power-of-two `merge_multimodal_embeddings`
+- Statically pinned hybrid KV cache: **`--kv-cache-dtype int4_swa_bf16 --kv-cache-memory-bytes 12562776064`** (`11.70 GiB` static → **`2,712,960` Global INT4 tokens = `20.7×` 131K** + `384` SWA-2048 BF16 blocks) with `MAX_NUM_BATCHED_TOKENS=4096` (and optional `255–281 MiB` `VLLM_TPU_FQ4_FUSED_MLP_PREFILL=1` chunked MLP)
 - Adaptive DFlash2 (`VLLM_TPU_SPEC_MAX_CONCURRENCY=4`, `draft_step_hbm_reserve_gb=0.14 GiB`) + zero-restart `vllm_xargs` (`spec_k`, `tree_dflash2`, `tree_size`)
 
 > **Primary Prefill MFU Metric**: Because Muse Glimmer 1.5 runs in **W4A8 (INT4 weights / INT8 activations)** on TPU v6e's **1,836 TOPS INT8** systolic MXU, all prefill MFU numbers below are reported against **1,836 TOPS INT8**.
@@ -22,7 +22,7 @@ All measurements below were collected live on **Google Colab TPU v6e-1 (Trillium
 | **Single-Stream Linear Spec `c=1, spec_k=15` (Code / Counting)** | — | — | **`372.4–471.7 tok/s` code / `1,031.0 tok/s` counting** (`15.12–15.24 ms/step`) |
 | **Single-Stream Tree-DFlash2 `c=1, T=32`** | Net-positive over `lin15` | Single-pass Pallas tree RPA + donated `0.50 ms` KV compact (`+0.33 ms` vs `lin15`) | **`543.9 tok/s` (`8.33 t/st`, `+46%` vs `lin15` on `code`) / `231.4 tok/s` (`+36%` on Raft prose) / `1,004.8 tok/s` counting** (`15.52–15.56 ms/step`) |
 | **Multi-Concurrency `c = 4 / 64 / 128` (Unified Adaptive Server)** | **7,500+ tok/s** at `c=128` | `VLLM_TPU_SPEC_MAX_CONCURRENCY=4` + `int4_swa_bf16` | **`660.8 tok/s` (`c=4` auto DFlash2, `2.01×`) / `4,644 tok/s` (`c=64`, 94% ret.) / `7,660 tok/s` auto (`7,749` `k0`, zero regression at `c=128`; `8,351 tok/s` on `int8_swa_bf16`)** |
-| **Active HBM KV Capacity (`int4_swa_bf16` + ViT Offload)** | Max 128K capacity | `10.69 GiB` KV HBM at `util=0.85` (`3.45 KiB/tok` Global INT4) | **`2,405,248` Global tokens (`18.4×` @ 131K) + `384` SWA blocks**; `45K` Needle-in-Haystack exact pass; static-bucketed ViT (`4.6–6.0s` unseen res, flat `28.43->28.44 GiB` HBM across 15 images + `19.6K` + `c=128`) |
+| **Active HBM KV Capacity (`int4_swa_bf16` + CPU ViT)** | Static max 128K capacity | `11.70 GiB` static KV (`3.45 KiB/tok` Global INT4) | **`2,712,960` Global tokens (`20.7×` @ 131K) + `384` SWA blocks**; `4K/8K/16K` = `12.7K / 12.5K / 11.2K tok/s` (`36.4% / 35.9% / 32.4%` INT8 MFU); concurrent `16K + 2×896px + 1120px` peak `29.84 / 31.24 GiB` (`0` OOM) |
 
 ---
 
