@@ -22,7 +22,7 @@ All measurements below were collected live on **Google Colab TPU v6e-1 (Trillium
 | **Single-Stream Linear Spec `c=1, spec_k=15` (Code / Counting)** | — | — | **`372.4–471.7 tok/s` code / `1,031.0 tok/s` counting** (`15.12–15.24 ms/step`) |
 | **Single-Stream Tree-DFlash2 `c=1, T=32`** | Net-positive over `lin15` | Single-pass Pallas tree RPA + donated `0.50 ms` KV compact (`+0.33 ms` vs `lin15`) | **`543.9 tok/s` (`8.33 t/st`, `+46%` vs `lin15` on `code`) / `231.4 tok/s` (`+36%` on Raft prose) / `1,004.8 tok/s` counting** (`15.52–15.56 ms/step`) |
 | **Multi-Concurrency `c = 4 / 64 / 128` (Unified Adaptive Server)** | **7,500+ tok/s** at `c=128` | `VLLM_TPU_SPEC_MAX_CONCURRENCY=4` + `int4_swa_bf16` | **`660.8 tok/s` (`c=4` auto DFlash2, `2.01×`) / `4,644 tok/s` (`c=64`, 94% ret.) / `7,660 tok/s` auto (`7,749` `k0`, zero regression at `c=128`; `8,351 tok/s` on `int8_swa_bf16`)** |
-| **Active HBM KV Capacity (`int4_swa_bf16` + CPU ViT)** | Static max 128K capacity | `11.70 GiB` static KV (`3.45 KiB/tok` Global INT4) | **`2,712,960` Global tokens (`20.7×` @ 131K) + `384` SWA blocks**; `4K/8K/16K` = `12.7K / 12.5K / 11.2K tok/s` (`36.4% / 35.9% / 32.4%` INT8 MFU); concurrent `16K + 2×896px + 1120px` peak `29.84 / 31.24 GiB` (`0` OOM) |
+| **Active HBM KV Capacity & Long Prefill (`int4_swa_bf16` + CPU ViT)** | Static max 128K capacity + flat long prefill | `11.70 GiB` static KV (`3.45 KiB/tok` Global INT4, `bq=128, bkv_pages=8` direct-dequant) | **`2,712,960` Global tokens (`20.7×` @ 131K) + `384` SWA blocks**; cold prefill **`12,913` (8K) / `13,729` (16K, `39.3%` MFU) / `13,015` (32K) / `11,767` (54K) / `9,992 tok/s` (100K)** (`54K` NIH `PASS=True`); `c=128` E2E **`5,285 tok/s`**; peak `30.25–30.46 / 31.24 GiB` (`0` OOM) |
 
 ---
 

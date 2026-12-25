@@ -18,12 +18,12 @@ Exact pinned upstream and patched commit SHAs live in [`manifests/vllm.env`](man
 
 | Metric | TPU v6e-1 Spec / Floor | Live Measured Result |
 |---|---|---|
-| **Cold Prefill INT8 MFU** (1,836 TOPS) | `1,836 TOPS` INT8 MXU (`MAX_NUM_BATCHED_TOKENS=4096`) | **`36.4%` (4K, `12,710 tok/s`) / `35.9%` (8K, `12,490 tok/s`) / `32.4%` (16K, `11,160 tok/s`)** (`int4_swa_bf16`; `43.0% / 39.9% / 38.8%` on `int8_swa_bf16`) |
+| **Cold Prefill (`int4_swa_bf16`, `M=4096`)** | `1,836 TOPS` INT8 MXU (`bq=128, bkv_pages=8` direct-dequant INT4 Global KV) | **`12,913` (8K) / `13,729` (16K, `39.3%` MFU) / `13,015` (32K) / `11,767` (54K) / `9,992 tok/s` (100K)** (`54K` NIH `PASS=True`) |
 | **Single-Stream Decode (`c=1, spec_k=0`)** | `1,600 GB/s` nominal (`1,364 GB/s` = `10.02 ms` measured 24L zero-compute DMA floor) | **`78.6 tok/s` (`12.72 ms/step`)** — 21% faster than TrillEngine (`64.7 tok/s`) |
 | **Single-Stream Linear Spec (`c=1, spec_k=15`)** | 5L DFlash2 drafter (`+2.3 ms/step`) | **`185–240 tok/s` prose / `266–472 tok/s` code / `844–1,031 tok/s` counting** (`15.1–15.2 ms/step`) |
 | **Single-Stream Tree-DFlash2 (`c=1, T=32`)** | Single-pass Pallas tree RPA + donated `0.50 ms` KV compact (`+0.33 ms` vs `lin15`) | **`212.6–231.4 tok/s` prose / `308–544 tok/s` code / `885–1,005 tok/s` counting** (`15.5 ms/step`) |
 | **Adaptive `c<=4` & Multi-Concurrency (`c=1..128`)** | `32 GiB` HBM, `VLLM_TPU_SPEC_MAX_CONCURRENCY=4`, `MAX_NUM_SEQS=128` | **`660.8 tok/s` (`c=4` auto DFlash2, `2.01×`) / `4,644 tok/s` (`c=64`, 94% ret.) / `7,660–7,749 tok/s` (`c=128` auto vs `k0`, zero regression!)** |
-| **Static HBM KV Cache (`int4_swa_bf16` + CPU ViT)** | `11.70 GiB` static (`--kv-cache-memory-bytes=12562776064`; `8.94 GiB` Global INT4 @ **`3,536 B/tok`** + `2.76 GiB` SWA-2048; ViT **`0.000 GiB`** TPU HBM) | **`2,712,960 Global tokens` (`21,195 blocks`, `20.7×` @ 131K)** + `384` SWA blocks; 22-thread pure-CPU ViT (`0.53s` 224px / `1.48s` 448px / `3.27s` 672px), peak `<= 30.3 GiB` under concurrent `16K + 2×896px + 1120px` |
+| **Static HBM KV Cache (`int4_swa_bf16` + CPU ViT)** | `11.70 GiB` static (`--kv-cache-memory-bytes=12562776064`; `8.94 GiB` Global INT4 @ **`3,536 B/tok`** + `2.76 GiB` SWA-2048; ViT **`0.000 GiB`** TPU HBM) | **`2,712,960 Global tokens` (`21,195 blocks`, `20.7×` @ 131K)** + `384` SWA blocks; 22-thread pure-CPU ViT (`0.53s` 224px / `1.48s` 448px / `3.27s` 672px); `c=128` E2E **`5,285 tok/s`** (`+43%`); peak `30.25–30.46 / 31.24 GiB` (`0` OOM) |
 
 ## Key Features
 
