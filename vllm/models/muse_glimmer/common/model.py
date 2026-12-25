@@ -34,6 +34,7 @@ adapter/projection stack.
 import bisect
 import itertools
 import math
+import os
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from functools import cached_property
@@ -138,6 +139,13 @@ from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
 
 logger = init_logger(__name__)
+
+try:
+    from vllm_torchtpu.layers.adapter.quantization.fractional_q4 import (
+        fractional_q4_fused_mlp_prefill as _tpu_fq4_fused_mlp_prefill,
+    )
+except Exception:
+    _tpu_fq4_fused_mlp_prefill = None
 
 _ModuleCpuState = tuple[
     list[tuple[nn.Parameter, torch.Tensor]],
@@ -987,6 +995,35 @@ class MuseGlimmerVisionAttention(nn.Module):
             self.head_dim,
         )
         query, key, value = qkv.unbind(1)
+        if hidden_states.device.type == "cpu":
+            # Pure-CPU NEOX 2D RoPE + per-segment SDPA so CPU-offloaded vision
+            # never touches TPU HBM or dispatches OOT TPU CustomOps.
+            cos = rotary_pos_emb_cos.to(torch.float32).unsqueeze(1)
+            sin = rotary_pos_emb_sin.to(torch.float32).unsqueeze(1)
+            q1, q2 = query.to(torch.float32).chunk(2, dim=-1)
+            k1, k2 = key.to(torch.float32).chunk(2, dim=-1)
+            query = torch.cat([q1 * cos - q2 * sin, q2 * cos + q1 * sin], dim=-1).to(
+                query.dtype
+            )
+            key = torch.cat([k1 * cos - k2 * sin, k2 * cos + k1 * sin], dim=-1).to(
+                key.dtype
+            )
+            cu_list = cu_seqlens.tolist()
+            out_chunks: list[torch.Tensor] = []
+            scale = self.head_dim**-0.5
+            for s, e in zip(cu_list[:-1], cu_list[1:]):
+                if e <= s:
+                    continue
+                q_s = query[s:e].transpose(0, 1).unsqueeze(0)
+                k_s = key[s:e].transpose(0, 1).unsqueeze(0)
+                v_s = value[s:e].transpose(0, 1).unsqueeze(0)
+                o_s = F.scaled_dot_product_attention(
+                    q_s, k_s, v_s, is_causal=False, scale=scale
+                )
+                out_chunks.append(o_s.squeeze(0).transpose(0, 1).reshape(e - s, -1))
+            output = torch.cat(out_chunks, dim=0)
+            output, _ = self.o_proj(output)
+            return output
         query, key = self.apply_rotary_emb(
             torch.stack([query, key]).contiguous(),
             rotary_pos_emb_cos,
@@ -1437,6 +1474,133 @@ class MuseGlimmerVisionEncoder(nn.Module):
             offset += grid_height * grid_width
 
         orig_patches = int(pixel_values.shape[0])
+        run_vision_on_cpu = (
+            self._cpu_offloaded
+            and device.type == "tpu"
+            and os.environ.get("VLLM_TPU_VISION_ON_CPU", "1") == "1"
+        )
+        if run_vision_on_cpu:
+            # Execute the entire 50-layer vision encoder natively on host CPU so
+            # vision uses strictly 0 B of TPU HBM (no weights, no XLA graphs,
+            # no high-res activation spikes) and zero per-resolution compiles.
+            t_start = time.perf_counter()
+            cpu_dev = torch.device("cpu")
+            pv_cpu = pixel_values.to(device=cpu_dev, dtype=dtype)
+            pos_embs_cpu = {
+                grid: self._get_pos_emb(*grid, cpu_dev).to(dtype) for grid in layouts
+            }
+            pos_cpu = torch.cat([pos_embs_cpu[grid] for grid in grids], dim=0)
+            cos_cpu, sin_cpu = self._make_2d_rope(
+                torch.from_numpy(np.concatenate(heights).astype(np.float32)),
+                torch.from_numpy(np.concatenate(widths).astype(np.float32)),
+            )
+            inverse_np = None
+            if has_sparse_layers:
+                window_order = np.concatenate(window_orders)
+                perm_cpu = torch.from_numpy(window_order)
+                inverse_np = np.empty_like(window_order)
+                inverse_np[window_order] = np.arange(len(window_order))
+                pv_cpu = pv_cpu[perm_cpu]
+                pos_cpu = pos_cpu[perm_cpu]
+                cos_cpu = cos_cpu[perm_cpu]
+                sin_cpu = sin_cpu[perm_cpu]
+            t_prep = time.perf_counter() - t_start
+
+            t0 = time.perf_counter()
+            prev_threads = torch.get_num_threads()
+            vit_threads = int(
+                os.environ.get(
+                    "VLLM_TPU_VISION_CPU_THREADS",
+                    str(max(prev_threads, min(22, max(1, (os.cpu_count() or 2) // 2)))),
+                )
+            )
+            if vit_threads > prev_threads:
+                torch.set_num_threads(vit_threads)
+            try:
+                hidden_states = self.ln_pre(self.conv1_linear(pv_cpu) + pos_cpu)
+                hidden_states = hidden_states.unsqueeze(0)
+                global_cu = torch.tensor(
+                    [0, *np.asarray(global_seq_lens, dtype=np.int32).cumsum().tolist()],
+                    dtype=torch.int32,
+                    device=cpu_dev,
+                )
+                global_meta = (
+                    global_cu,
+                    torch.tensor(max(global_seq_lens), dtype=torch.int32),
+                    None,
+                )
+                sparse_meta = (
+                    (
+                        torch.tensor(
+                            [
+                                0,
+                                *np.asarray(sparse_seq_lens, dtype=np.int32)
+                                .cumsum()
+                                .tolist(),
+                            ],
+                            dtype=torch.int32,
+                            device=cpu_dev,
+                        ),
+                        torch.tensor(max(sparse_seq_lens), dtype=torch.int32),
+                        None,
+                    )
+                    if sparse_seq_lens
+                    else None
+                )
+                for layer_type, block in zip(self.layer_types, self.transformer):
+                    attention_metadata = (
+                        global_meta if layer_type == "full_attention" else sparse_meta
+                    )
+                    if attention_metadata is None:
+                        raise ValueError(
+                            "MuseGlimmer sparse attention metadata is missing"
+                        )
+                    hidden_states = block(
+                        hidden_states,
+                        cos_cpu,
+                        sin_cpu,
+                        *attention_metadata,
+                    )
+                hs_cpu = self.ln_post(hidden_states.squeeze(0))
+            finally:
+                if vit_threads > prev_threads:
+                    torch.set_num_threads(prev_threads)
+            t_compute = time.perf_counter() - t0
+
+            t0 = time.perf_counter()
+            if inverse_np is not None:
+                hs_cpu = hs_cpu[torch.from_numpy(inverse_np)]
+            if pool_factor > 1:
+                hs_cpu, post_grids = self._pool_video_features(
+                    hs_cpu, grids, pool_factor
+                )
+            else:
+                post_grids = list(grids)
+            shuffle_cache: dict[tuple[int, int], np.ndarray] = {}
+            shuffle_orders: list[np.ndarray] = []
+            post_offset = 0
+            for grid_height, grid_width in post_grids:
+                order = shuffle_cache.get((grid_height, grid_width))
+                if order is None:
+                    order = self._get_pixel_shuffle_order(grid_height, grid_width)
+                    shuffle_cache[(grid_height, grid_width)] = order
+                shuffle_orders.append(post_offset + order)
+                post_offset += grid_height * grid_width
+            out_cpu = self._pixel_shuffle_downsample(
+                hs_cpu, torch.from_numpy(np.concatenate(shuffle_orders))
+            )
+            t_post = time.perf_counter() - t0
+            logger.info(
+                "MuseGlimmer vision chunk (CPU): patches=%d total=%.3fs "
+                "(prep=%.3f compute=%.3f post=%.3f)",
+                orig_patches,
+                time.perf_counter() - t_start,
+                t_prep,
+                t_compute,
+                t_post,
+            )
+            return out_cpu if return_cpu else out_cpu.to(device=device)
+
         use_tpu_buckets = device.type == "tpu"
         if use_tpu_buckets:
             t_start = time.perf_counter()
@@ -1896,6 +2060,17 @@ class MuseGlimmerMLP(nn.Module):
         self.act_fn = SiluAndMul()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            _tpu_fq4_fused_mlp_prefill is not None
+            and x.device.type == "tpu"
+            and x.shape[0] >= 4096
+            and getattr(self.gate_up_proj, "_fq4_fused_swiglu", False)
+        ):
+            fused_out = _tpu_fq4_fused_mlp_prefill(
+                x, self.gate_up_proj, self.down_proj
+            )
+            if fused_out is not None:
+                return fused_out
         gate_up, _ = self.gate_up_proj(x)
         if getattr(self.gate_up_proj, "_fq4_fused_swiglu", False):
             x, _ = self.down_proj(gate_up)
@@ -2584,13 +2759,44 @@ class MuseGlimmerForCausalLM(
             if self._vision_cpu_offloaded
             else self.vision_encoder.conv1_linear.weight.device
         )
-        use_tpu_buckets = dev.type == "tpu"
+        run_vision_on_cpu = (
+            self._vision_cpu_offloaded
+            and dev.type == "tpu"
+            and os.environ.get("VLLM_TPU_VISION_ON_CPU", "1") == "1"
+        )
+        use_tpu_buckets = dev.type == "tpu" and not run_vision_on_cpu
         features = self.vision_encoder(
             pixel_values,
             grid_thw,
             pool_factor=pool_factor,
-            return_cpu=use_tpu_buckets,
+            return_cpu=(use_tpu_buckets or run_vision_on_cpu),
         )
+        if run_vision_on_cpu:
+            # Complete adapter + projection + RMSNorm on CPU so vision uses
+            # strictly 0 B of TPU HBM and transfers only final embeddings.
+            prev_threads = torch.get_num_threads()
+            vit_threads = int(
+                os.environ.get(
+                    "VLLM_TPU_VISION_CPU_THREADS",
+                    str(max(prev_threads, min(22, max(1, (os.cpu_count() or 2) // 2)))),
+                )
+            )
+            if vit_threads > prev_threads:
+                torch.set_num_threads(vit_threads)
+            try:
+                features = self.vision_adapter(features)
+                features = self.vision_projection(features)
+                features = F.rms_norm(
+                    features,
+                    (features.shape[-1],),
+                    eps=self.text_config.rms_norm_eps,
+                )
+            finally:
+                if vit_threads > prev_threads:
+                    torch.set_num_threads(prev_threads)
+            merge_length = (self.vision_encoder.merge_size * pool_factor) ** 2
+            split_sizes = (grid_thw.prod(-1) // merge_length).tolist()
+            return tuple(t.to(dev) for t in features.split(split_sizes))
         orig_feat_rows = int(features.shape[0])
         if use_tpu_buckets:
             feat_buckets = (64, 256, 576, 1024, 2048)
