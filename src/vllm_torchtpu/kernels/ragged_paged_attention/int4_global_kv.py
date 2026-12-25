@@ -164,18 +164,21 @@ def _make_int4_global_rpa_kernel(
         o_hbm_ref,              # [M_q_pad, 32, 128] bf16
         updated_kv_hbm_ref,     # [num_pages, 136, 128] int16 (aliased with kv_cache_hbm_ref)
         # VMEM scratch
-        page_x2_ref,            # [2, 136, 128] int16 (double-buffered read)
-        upd_page_ref,           # [136, 128] int16 (RMW page update buffer)
+        page_x2_ref,            # [2, bkv_pages * 136, 128] int16 (double-buffered read)
+        upd_page_x2_ref,        # [2, 136, 128] int16 (double-buffered RMW page update)
         src_data_ref,           # [2, 128, 128] int16 (chunk0, chunk1 for update)
         src_meta_ref,           # [2, 8, 128] int16
-        q_tile_ref,             # [bq_prefill, 32, 128] bf16
-        o_tile_ref,             # [bq_prefill, 32, 128] bf16
+        q_tile_ref,             # [q_tile_cap, 32, 128] bf16
+        o_tile_ref,             # [q_tile_cap, 32, 128] bf16
         # Semaphores
-        dma_sems,               # [4] DMA semaphores
+        dma_sems,               # [6] DMA semaphores
     ):
         pages_per_seq = page_indices_ref.shape[0] // kv_lens_ref.shape[0]
         num_src_chunks = new_packed_hbm_ref.shape[0] // PAGE_SIZE
+        decode_end = distribution_ref[0]
         total_reqs = distribution_ref[2]
+        q_tile_cap = q_tile_ref.shape[0]
+        upd_page_ref = upd_page_x2_ref.at[0]
         tree_size = (
             tree_bits_ref.shape[0] // kv_lens_ref.shape[0] if has_tree_mask else 1
         )
@@ -357,14 +360,26 @@ def _make_int4_global_rpa_kernel(
             l_new = l_prev * alpha + jnp.sum(p, axis=-1, keepdims=True)
 
             # O_tile = (P * v_scale) @ q_v + sum(P * v_min, axis=-1, keepdims=True)
-            p_vs = (p * v_scale_1d).astype(jnp.bfloat16)
+            # When valid_mask is provided, mask products explicitly so skipped
+            # out-of-range page slots in multi-page buffers are 100% NaN-proof.
+            if valid_mask is not None:
+                p_vs = jnp.where(valid_mask, p * v_scale_1d, jnp.float32(0.0)).astype(
+                    jnp.bfloat16
+                )
+                p_vm = jnp.sum(
+                    jnp.where(valid_mask, p * v_min_1d, jnp.float32(0.0)),
+                    axis=-1,
+                    keepdims=True,
+                )
+            else:
+                p_vs = (p * v_scale_1d).astype(jnp.bfloat16)
+                p_vm = jnp.sum(p * v_min_1d, axis=-1, keepdims=True)
             pv = lax.dot_general(
                 p_vs,
                 q_v_mat,
                 (((1,), (0,)), ((), ())),
                 preferred_element_type=jnp.float32,
             )
-            p_vm = jnp.sum(p * v_min_1d, axis=-1, keepdims=True)
             acc_new = acc_prev * alpha + pv + p_vm
             return m_curr, l_new, acc_new
 
@@ -566,7 +581,7 @@ def _make_int4_global_rpa_kernel(
 
             # Load Q tile [bq_static, 32, 128] overlapped with KV block 0 prefetch!
             q_flat_hbm = q_hbm_ref.reshape(q_hbm_ref.shape[0] * num_q_heads, HEAD_DIM)
-            q_flat_vmem = q_tile_ref.reshape(bq_prefill * num_q_heads, HEAD_DIM)
+            q_flat_vmem = q_tile_ref.reshape(q_tile_cap * num_q_heads, HEAD_DIM)
             q_copy = pltpu.make_async_copy(
                 q_flat_hbm.at[pl.ds(q_start_tile * num_q_heads, bq_static * num_q_heads), :],
                 q_flat_vmem.at[0 : bq_static * num_q_heads, :],
@@ -710,7 +725,7 @@ def _make_int4_global_rpa_kernel(
 
             # Store ONLY bq_act tokens back to o_hbm_ref (bq_act * 32 is always a multiple of 8!)
             o_flat_hbm = o_hbm_ref.reshape(o_hbm_ref.shape[0] * num_q_heads, HEAD_DIM)
-            o_flat_vmem = o_tile_ref.reshape(bq_prefill * num_q_heads, HEAD_DIM)
+            o_flat_vmem = o_tile_ref.reshape(q_tile_cap * num_q_heads, HEAD_DIM)
             o_copy = pltpu.make_async_copy(
                 o_flat_vmem.at[pl.ds(0, bq_act * num_q_heads), :],
                 o_flat_hbm.at[pl.ds(q_start_tile * num_q_heads, bq_act * num_q_heads), :],
@@ -747,7 +762,7 @@ def _make_int4_global_rpa_kernel(
                         q_hbm_ref.shape[0] * num_q_heads, HEAD_DIM
                     )
                     q_flat_vmem = q_tile_ref.reshape(
-                        bq_prefill * num_q_heads, HEAD_DIM
+                        q_tile_cap * num_q_heads, HEAD_DIM
                     )
                     q_copy = pltpu.make_async_copy(
                         q_flat_hbm.at[pl.ds(q_start * num_q_heads, num_q_heads), :],
@@ -871,7 +886,7 @@ def _make_int4_global_rpa_kernel(
                         o_hbm_ref.shape[0] * num_q_heads, HEAD_DIM
                     )
                     o_flat_vmem = o_tile_ref.reshape(
-                        bq_prefill * num_q_heads, HEAD_DIM
+                        q_tile_cap * num_q_heads, HEAD_DIM
                     )
                     o_copy = pltpu.make_async_copy(
                         o_flat_vmem.at[0:num_q_heads, :],
@@ -924,7 +939,295 @@ def _make_int4_global_rpa_kernel(
             lax.cond((q_len > 0) & (kv_len > 0), _run_req, lambda: None)
             return None
 
-        lax.fori_loop(0, total_reqs, _req_body, None)
+        def _run_pipelined_batch_decode(n_dec):
+            """Cross-request pipelined batch decode for requests [0 .. n_dec).
+
+            Eliminates per-request synchronous DMA barriers across c=64/128:
+              1. Preloads shared chunk-0 packed KV [0:128] & meta [8, 128] ONCE
+                 (eliminating 127x redundant HBM reads per layer).
+              2. Loads all n_dec queries in ONE single DMA overlapped with
+                 double-buffered Phase-1 KV page updates.
+              3. Runs Phase-2 cross-request double-buffered attention (next
+                 request's block 0 prefetches while current request computes)
+                 and skips redundant clamped page DMAs when kv_len < bkv_toks.
+              4. Writes all n_dec outputs back to HBM in ONE single DMA.
+            """
+            q_flat_hbm = q_hbm_ref.reshape(q_hbm_ref.shape[0] * num_q_heads, HEAD_DIM)
+            q_flat_vmem = q_tile_ref.reshape(q_tile_cap * num_q_heads, HEAD_DIM)
+            o_flat_hbm = o_hbm_ref.reshape(o_hbm_ref.shape[0] * num_q_heads, HEAD_DIM)
+            o_flat_vmem = o_tile_ref.reshape(q_tile_cap * num_q_heads, HEAD_DIM)
+
+            # Start batched Q load immediately (overlaps with all of Phase 1!)
+            q_all_copy = pltpu.make_async_copy(
+                q_flat_hbm.at[pl.ds(0, n_dec * num_q_heads), :],
+                q_flat_vmem.at[pl.ds(0, n_dec * num_q_heads), :],
+                dma_sems.at[5],
+            )
+            q_all_copy.start()
+
+            # Phase 1: Double-buffered KV page updates using preloaded chunk 0
+            if not skip_kv_update:
+                d0_pre = pltpu.make_async_copy(
+                    new_packed_hbm_ref.at[0:PAGE_SIZE, :],
+                    src_data_ref.at[0],
+                    dma_sems.at[4],
+                )
+                m0_pre = pltpu.make_async_copy(
+                    new_meta_hbm_ref.at[:, 0:PAGE_SIZE],
+                    src_meta_ref.at[0],
+                    dma_sems.at[4],
+                )
+                d0_pre.start()
+                m0_pre.start()
+
+                def _phys_last(r_idx):
+                    kvl = jnp.maximum(kv_lens_ref[r_idx], 1)
+                    p_last = (kvl - 1) // PAGE_SIZE
+                    return page_indices_ref[r_idx * pages_per_seq + p_last]
+
+                def _start_upd_rd(r_idx, slot):
+                    phys = _phys_last(r_idx)
+                    pltpu.make_async_copy(
+                        updated_kv_hbm_ref.at[phys, :, :],
+                        upd_page_x2_ref.at[slot],
+                        dma_sems.at[slot],
+                    ).start()
+
+                def _wait_upd_rd(r_idx, slot):
+                    phys = _phys_last(r_idx)
+                    pltpu.make_async_copy(
+                        updated_kv_hbm_ref.at[phys, :, :],
+                        upd_page_x2_ref.at[slot],
+                        dma_sems.at[slot],
+                    ).wait()
+
+                def _start_upd_wb(r_idx, slot):
+                    phys = _phys_last(r_idx)
+                    pltpu.make_async_copy(
+                        upd_page_x2_ref.at[slot],
+                        updated_kv_hbm_ref.at[phys, :, :],
+                        dma_sems.at[2 + slot],
+                    ).start()
+
+                def _wait_upd_wb(r_idx, slot):
+                    phys = _phys_last(r_idx)
+                    pltpu.make_async_copy(
+                        upd_page_x2_ref.at[slot],
+                        updated_kv_hbm_ref.at[phys, :, :],
+                        dma_sems.at[2 + slot],
+                    ).wait()
+
+                _start_upd_rd(0, 0)
+                d0_pre.wait()
+                m0_pre.wait()
+                src_d0 = src_data_ref[0]
+                src_m0 = src_meta_ref[0]
+
+                def _upd_body(r_idx, _):
+                    cur = r_idx & 1
+                    nxt = cur ^ 1
+
+                    def _prefetch_next():
+                        lax.cond(
+                            r_idx >= 1,
+                            lambda: _wait_upd_wb(r_idx - 1, nxt),
+                            lambda: None,
+                        )
+                        _start_upd_rd(r_idx + 1, nxt)
+
+                    lax.cond(r_idx + 1 < n_dec, _prefetch_next, lambda: None)
+                    _wait_upd_rd(r_idx, cur)
+
+                    kvl = kv_lens_ref[r_idx]
+                    q_st = cu_q_lens_ref[r_idx]
+                    dst_lo = (kvl - 1) & (PAGE_SIZE - 1)
+                    shift0 = (dst_lo - q_st) & (PAGE_SIZE - 1)
+                    old_d = upd_page_x2_ref[cur, 0:PAGE_SIZE, :]
+                    old_m = upd_page_x2_ref[cur, PAGE_SIZE:PAGE_ROWS, :]
+                    new_d = jnp.where(
+                        row_iota == dst_lo,
+                        pltpu.roll(src_d0, shift0, axis=0),
+                        old_d,
+                    )
+                    new_m = jnp.where(
+                        lane_iota_meta == dst_lo,
+                        pltpu.roll(src_m0, shift0, axis=1),
+                        old_m,
+                    )
+                    upd_page_x2_ref[cur, 0:PAGE_SIZE, :] = new_d
+                    upd_page_x2_ref[cur, PAGE_SIZE:PAGE_ROWS, :] = new_m
+                    _start_upd_wb(r_idx, cur)
+                    return None
+
+                lax.fori_loop(0, n_dec, _upd_body, None)
+                last_r = n_dec - 1
+                _wait_upd_wb(last_r, last_r & 1)
+                lax.cond(
+                    n_dec >= 2,
+                    lambda: _wait_upd_wb(n_dec - 2, (n_dec - 2) & 1),
+                    lambda: None,
+                )
+
+            # Phase 2: Cross-request double-buffered multi-page decode attention
+            step_toks = bkv_pages * PAGE_SIZE
+
+            def _start_dec_blk(r_idx, blk_i, sem_i):
+                n_pages_r = (jnp.maximum(kv_lens_ref[r_idx], 1) + PAGE_SIZE - 1) // PAGE_SIZE
+                p_base = blk_i * bkv_pages
+                for pi in range(bkv_pages):
+                    p = p_base + pi
+                    valid_p = p < n_pages_r
+
+                    def _do_cp(p_=p, pi_=pi):
+                        phys = page_indices_ref[r_idx * pages_per_seq + p_]
+                        pltpu.make_async_copy(
+                            updated_kv_hbm_ref.at[phys, :, :],
+                            page_x2_ref.at[sem_i, pl.ds(pi_ * PAGE_ROWS, PAGE_ROWS), :],
+                            dma_sems.at[sem_i],
+                        ).start()
+
+                    lax.cond(valid_p, _do_cp, lambda: None)
+
+            def _wait_dec_blk(r_idx, blk_i, sem_i):
+                n_pages_r = (jnp.maximum(kv_lens_ref[r_idx], 1) + PAGE_SIZE - 1) // PAGE_SIZE
+                p_base = blk_i * bkv_pages
+                for pi in range(bkv_pages):
+                    p = p_base + pi
+                    valid_p = p < n_pages_r
+
+                    def _do_wt(p_=p, pi_=pi):
+                        phys = page_indices_ref[r_idx * pages_per_seq + p_]
+                        pltpu.make_async_copy(
+                            updated_kv_hbm_ref.at[phys, :, :],
+                            page_x2_ref.at[sem_i, pl.ds(pi_ * PAGE_ROWS, PAGE_ROWS), :],
+                            dma_sems.at[sem_i],
+                        ).wait()
+
+                    lax.cond(valid_p, _do_wt, lambda: None)
+
+            # Start prefetching request 0's block 0 before waiting Q!
+            _start_dec_blk(0, 0, 0)
+            q_all_copy.wait()
+
+            def _dec_req_body(r_idx, cur_sem):
+                kvl = kv_lens_ref[r_idx]
+                n_pages_r = (jnp.maximum(kvl, 1) + PAGE_SIZE - 1) // PAGE_SIZE
+                n_blks_r = (n_pages_r + bkv_pages - 1) // bkv_pages
+                n_full_r = jnp.minimum(n_blks_r, kvl // step_toks)
+
+                q_r = q_tile_ref[r_idx, :, :]  # [32, 128]
+                q0 = q_r[0:g, :]
+                q1 = q_r[g : 2 * g, :]
+                q0_sum = jnp.sum(q0.astype(jnp.float32), axis=-1, keepdims=True)
+                q1_sum = jnp.sum(q1.astype(jnp.float32), axis=-1, keepdims=True)
+
+                m0 = jnp.full((g, 1), -jnp.inf, dtype=jnp.float32)
+                l0 = jnp.zeros((g, 1), dtype=jnp.float32)
+                acc0 = jnp.zeros((g, HEAD_DIM), dtype=jnp.float32)
+                m1 = jnp.full((g, 1), -jnp.inf, dtype=jnp.float32)
+                l1 = jnp.zeros((g, 1), dtype=jnp.float32)
+                acc1 = jnp.zeros((g, HEAD_DIM), dtype=jnp.float32)
+
+                def _step_blk(bi, carry, use_mask: bool):
+                    m0_c, l0_c, acc0_c, m1_c, l1_c, acc1_c, sem_c = carry
+                    nxt_sem = sem_c ^ 1
+                    has_nxt_blk = (bi + 1) < n_blks_r
+                    has_nxt_req = (r_idx + 1) < n_dec
+
+                    def _pf_next_req():
+                        lax.cond(
+                            has_nxt_req,
+                            lambda: _start_dec_blk(r_idx + 1, 0, nxt_sem),
+                            lambda: None,
+                        )
+
+                    lax.cond(
+                        has_nxt_blk,
+                        lambda: _start_dec_blk(r_idx, bi + 1, nxt_sem),
+                        _pf_next_req,
+                    )
+                    _wait_dec_blk(r_idx, bi, sem_c)
+
+                    qk0, qv0, qk1, qv1, meta_f32 = _unpack_pages(sem_c, bkv_pages)
+                    if soft_cap_py is None:
+                        k0_s = meta_f32[0:1, :] * sm_scale_log2e_f32
+                        k1_s = meta_f32[2:3, :] * sm_scale_log2e_f32
+                        k0_m = meta_f32[4:5, :] * sm_scale_log2e_f32
+                        k1_m = meta_f32[6:7, :] * sm_scale_log2e_f32
+                    else:
+                        k0_s = meta_f32[0:1, :]
+                        k1_s = meta_f32[2:3, :]
+                        k0_m = meta_f32[4:5, :]
+                        k1_m = meta_f32[6:7, :]
+
+                    if use_mask:
+                        k_pos = bi * step_toks + k_iota_bkv
+                        vm = jnp.broadcast_to(k_pos < kvl, (g, step_toks))
+                    else:
+                        vm = None
+
+                    m0_c, l0_c, acc0_c = _flash_step_head(
+                        q0, q0_sum, qk0, qv0, k0_s, meta_f32[1:2, :],
+                        k0_m, meta_f32[5:6, :], vm, m0_c, l0_c, acc0_c,
+                    )
+                    m1_c, l1_c, acc1_c = _flash_step_head(
+                        q1, q1_sum, qk1, qv1, k1_s, meta_f32[3:4, :],
+                        k1_m, meta_f32[7:8, :], vm, m1_c, l1_c, acc1_c,
+                    )
+                    return m0_c, l0_c, acc0_c, m1_c, l1_c, acc1_c, nxt_sem
+
+                carry = lax.fori_loop(
+                    0,
+                    n_full_r,
+                    lambda bi, c: _step_blk(bi, c, False),
+                    (m0, l0, acc0, m1, l1, acc1, cur_sem),
+                )
+                m0, l0, acc0, m1, l1, acc1, cur_sem = lax.fori_loop(
+                    n_full_r,
+                    n_blks_r,
+                    lambda bi, c: _step_blk(bi, c, True),
+                    carry,
+                )
+
+                o_tile_ref[r_idx, 0:g, :] = (
+                    acc0 / jnp.maximum(l0, 1e-12)
+                ).astype(jnp.bfloat16)
+                o_tile_ref[r_idx, g : 2 * g, :] = (
+                    acc1 / jnp.maximum(l1, 1e-12)
+                ).astype(jnp.bfloat16)
+                return cur_sem
+
+            lax.fori_loop(0, n_dec, _dec_req_body, jnp.int32(0))
+
+            # Write all n_dec outputs back to HBM in ONE single DMA!
+            o_all_copy = pltpu.make_async_copy(
+                o_flat_vmem.at[pl.ds(0, n_dec * num_q_heads), :],
+                o_flat_hbm.at[pl.ds(0, n_dec * num_q_heads), :],
+                dma_sems.at[4],
+            )
+            o_all_copy.start()
+            o_all_copy.wait()
+
+        # Use cross-request pipelined batch decode for multi-request decode
+        # batches (2 <= decode_end <= min(q_tile_cap, 128)), keeping c=1 on
+        # _do_single_page_decode / _req_body and prefill/tree on _req_body.
+        use_batch_dec = (
+            (not has_tree_mask)
+            & (decode_end >= 2)
+            & (decode_end <= jnp.minimum(q_tile_cap, PAGE_SIZE))
+        )
+
+        def _do_batched_and_rest():
+            _run_pipelined_batch_decode(decode_end)
+            lax.fori_loop(decode_end, total_reqs, _req_body, None)
+
+        def _do_all_general():
+            lax.fori_loop(0, total_reqs, _req_body, None)
+
+        if has_tree_mask:
+            _do_all_general()
+        else:
+            lax.cond(use_batch_dec, _do_batched_and_rest, _do_all_general)
 
     return _kernel
 
@@ -994,19 +1297,20 @@ def int4_global_ragged_paged_attention(
         jax.ShapeDtypeStruct((num_pages, PAGE_ROWS, HEAD_DIM), jnp.int16),
     )
 
+    q_tile_cap = max(bq_prefill, min(m, PAGE_SIZE)) if not has_tree else bq_prefill
     scratch_shapes = (
         pltpu.VMEM((2, bkv_pages * PAGE_ROWS, HEAD_DIM), jnp.int16),
-        pltpu.VMEM((PAGE_ROWS, HEAD_DIM), jnp.int16),
+        pltpu.VMEM((2, PAGE_ROWS, HEAD_DIM), jnp.int16),
         pltpu.VMEM((2, PAGE_SIZE, HEAD_DIM), jnp.int16),
         pltpu.VMEM((2, META_ROWS, PAGE_SIZE), jnp.int16),
-        pltpu.VMEM((bq_prefill, num_q_heads, head_dim), jnp.bfloat16),
-        pltpu.VMEM((bq_prefill, num_q_heads, head_dim), jnp.bfloat16),
-        pltpu.SemaphoreType.DMA((4,)),
+        pltpu.VMEM((q_tile_cap, num_q_heads, head_dim), jnp.bfloat16),
+        pltpu.VMEM((q_tile_cap, num_q_heads, head_dim), jnp.bfloat16),
+        pltpu.SemaphoreType.DMA((6,)),
     )
 
     vmem_bytes = (
         64 * 1024 * 1024
-        if (bq_prefill >= 128 or bkv_pages >= 8)
+        if (q_tile_cap >= 128 or bkv_pages >= 8)
         else 16 * 1024 * 1024
     )
     out_padded, updated_kv_3d = pl.pallas_call(

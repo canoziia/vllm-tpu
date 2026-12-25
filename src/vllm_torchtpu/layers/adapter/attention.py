@@ -503,7 +503,7 @@ def _pallas_rpa_kernel_default(
         if m_q <= 64:
             bq, bkv_p = 32, 4
         elif m_q <= 256:
-            bq, bkv_p = 64, 8
+            bq, bkv_p = 64, 4
         else:
             bq, bkv_p = 128, 8
         out, new_kv = int4_global_ragged_paged_attention(
