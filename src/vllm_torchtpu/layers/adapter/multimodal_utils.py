@@ -70,9 +70,7 @@ def merge_multimodal_embeddings(
     if is_multimodal is None:
         raise ValueError("is_multimodal is required when merging multimodal embeddings")
 
-    mm_embeds = _flatten_embeddings(multimodal_embeddings).to(
-        device=inputs_embeds.device, dtype=inputs_embeds.dtype
-    )
+    mm_embeds_raw = _flatten_embeddings(multimodal_embeddings)
     mask_cpu = is_multimodal.detach().reshape(-1).to(device="cpu", dtype=torch.bool)
     if inputs_embeds.dim() != 2 or mask_cpu.numel() != inputs_embeds.shape[0]:
         raise ValueError(
@@ -82,13 +80,35 @@ def merge_multimodal_embeddings(
         )
     expected = int(mask_cpu.sum().item())
     valid_rows = _valid_rows.get()
-    actual = mm_embeds.shape[0] if valid_rows is None else valid_rows
+    actual = mm_embeds_raw.shape[0] if valid_rows is None else valid_rows
     if actual != expected:
         raise ValueError(
             f"Attempted to assign {actual} multimodal tokens to {expected} placeholders"
         )
     if actual == 0:
         return inputs_embeds
+
+    # Pad mm_embeds on CPU into a small fixed power-of-two bucket before H2D +
+    # index_select on TPU so arbitrary image resolutions never trace new XLA ops.
+    if inputs_embeds.device.type == "tpu" and valid_rows is None:
+        mm_buckets = (64, 128, 256, 512, 1024, 2048, 4096)
+        bucket_rows = next(
+            (b for b in mm_buckets if b >= mm_embeds_raw.shape[0]),
+            ((mm_embeds_raw.shape[0] + 1023) // 1024) * 1024,
+        )
+        pad_rows = bucket_rows - mm_embeds_raw.shape[0]
+        if pad_rows > 0:
+            mm_cpu = mm_embeds_raw.to(device="cpu", dtype=inputs_embeds.dtype)
+            mm_cpu = torch.nn.functional.pad(mm_cpu, (0, 0, 0, pad_rows))
+            mm_embeds = mm_cpu.to(device=inputs_embeds.device)
+        else:
+            mm_embeds = mm_embeds_raw.to(
+                device=inputs_embeds.device, dtype=inputs_embeds.dtype
+            )
+    else:
+        mm_embeds = mm_embeds_raw.to(
+            device=inputs_embeds.device, dtype=inputs_embeds.dtype
+        )
 
     media_indices_cpu = mask_cpu.to(torch.int64).cumsum(0).sub_(1)
     media_indices_cpu.clamp_(min=0)

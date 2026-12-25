@@ -492,6 +492,26 @@ def fractional_q4_matmul_w4a8(
             xq = jnp.clip(
                 jnp.rint((x_in * inv_xs).astype(jnp.float32)), -127.0, 127.0
             ).astype(jnp.int8)
+            m_chunk = 2048
+            if orig_m > 4096 and orig_m % m_chunk == 0:
+                xq_chunks = xq.reshape(orig_m // m_chunk, m_chunk, orig_k)
+                xs_chunks = xs.reshape(orig_m // m_chunk, m_chunk, 1)
+
+                def _scan_body(_, pair):
+                    xq_c, xs_c = pair
+                    dot_c = jax.lax.dot_general(
+                        xq_c,
+                        w_i8,
+                        (((1,), (0,)), ((), ())),
+                        preferred_element_type=jnp.int32,
+                    )
+                    out_c = (
+                        (dot_c.astype(jnp.float32) * eff_s[None, :]) * xs_c
+                    ).astype(x.dtype)
+                    return None, out_c
+
+                _, out_chunks = jax.lax.scan(_scan_body, None, (xq_chunks, xs_chunks))
+                return out_chunks.reshape(orig_m, orig_n)
             dot = jax.lax.dot_general(
                 xq,
                 w_i8,
@@ -788,6 +808,33 @@ def fractional_q4_matmul_w4a8_swiglu(
             xq = jnp.clip(
                 jnp.rint((x_in * inv_xs).astype(jnp.float32)), -127.0, 127.0
             ).astype(jnp.int8)
+            m_chunk = 2048
+            if orig_m > 4096 and orig_m % m_chunk == 0:
+                xq_chunks = xq.reshape(orig_m // m_chunk, m_chunk, orig_k)
+                xs_chunks = xs.reshape(orig_m // m_chunk, m_chunk, 1)
+
+                def _swiglu_scan_body(_, pair):
+                    xq_c, xs_c = pair
+                    dot_g = jax.lax.dot_general(
+                        xq_c,
+                        wg_i8,
+                        (((1,), (0,)), ((), ())),
+                        preferred_element_type=jnp.int32,
+                    )
+                    dot_u = jax.lax.dot_general(
+                        xq_c,
+                        wu_i8,
+                        (((1,), (0,)), ((), ())),
+                        preferred_element_type=jnp.int32,
+                    )
+                    gv = (dot_g.astype(jnp.float32) * sg[None, :]) * xs_c
+                    uv = (dot_u.astype(jnp.float32) * su[None, :]) * xs_c
+                    return None, (gv * jax.nn.sigmoid(gv) * uv).astype(x.dtype)
+
+                _, out_chunks = jax.lax.scan(
+                    _swiglu_scan_body, None, (xq_chunks, xs_chunks)
+                )
+                return out_chunks.reshape(orig_m, n_half)
             dot_g = jax.lax.dot_general(
                 xq, wg_i8, (((1,), (0,)), ((), ())), preferred_element_type=jnp.int32
             )
@@ -914,6 +961,134 @@ def fractional_q4_matmul_w4a8_swiglu(
     with jax.named_scope(f"fractional_q4_w4a8_swiglu_m{bm}_n{half_bn}_g{g_blk}"):
         out = pallas_fn(x_in, w_pack, ws_3d, wz_3d)
     return out[:orig_m, :n_half]
+
+
+def fractional_q4_mlp_w4a8_prefill(
+    x: jax.Array,  # [M, K] bf16 (M >= 4096, M % m_chunk == 0)
+    w_gu_pack: jax.Array,  # [G_in, 128, 2 * N_half] int8, tile-paired per half_bn
+    w_gu_scale: jax.Array,
+    w_gu_zp: jax.Array,
+    w_dn_pack: jax.Array,  # [G_mid, 128, K] int8
+    w_dn_scale: jax.Array,
+    w_dn_zp: jax.Array,
+    *,
+    group_size: int = GROUP_SIZE,
+    half_bn: int = SWIGLU_PAIR_HALF_BN,
+    m_chunk: int = 1024,
+) -> jax.Array:
+    """Memory-bounded fused W4A8 prefill MLP: gate_up + SiLU*up + down_proj.
+
+    Splits intermediate_size (N_half) into two halves via jax.lax.fori_loop and
+    streams M in m_chunk=1024 blocks via jax.lax.scan, so:
+      - Only half of unpacked gate/up/down int8 weights (~200 MiB) live at once.
+      - int32 dot accumulators stay at [1024, N_half/2] (~41 MiB each).
+      - The full [M, N_half] BF16 intermediate tensor is NEVER materialized in HBM.
+    Total transient MLP workspace is ~0.33 GiB (M=4096) / ~0.39 GiB (M=8192).
+    """
+    orig_m, orig_k = x.shape
+    n_groups_in, half_gs_in, gu_orig_n = w_gu_pack.shape
+    n_groups_mid, half_gs_mid, dn_orig_n = w_dn_pack.shape
+    assert half_gs_in * 2 == group_size and half_gs_mid * 2 == group_size
+    assert orig_k == n_groups_in * group_size
+    assert dn_orig_n == orig_k
+    n_half = gu_orig_n // 2
+    assert n_half == n_groups_mid * group_size
+    n_tiles = n_half // half_bn
+    assert n_tiles % 2 == 0 and (n_half // 2) % group_size == 0
+    assert orig_m % m_chunk == 0
+
+    half_cols = n_half // 2
+    half_packed_cols = gu_orig_n // 2
+    half_groups = half_cols // group_size
+    num_m_chunks = orig_m // m_chunk
+
+    x_in = x.astype(jnp.bfloat16) if x.dtype != jnp.bfloat16 else x
+    with jax.named_scope(f"fractional_q4_mlp_prefill_m{orig_m}_k{orig_k}_n{n_half}"):
+        amax = jnp.max(jnp.abs(x_in), axis=-1, keepdims=True)
+        xs = jnp.maximum(
+            amax.astype(jnp.float32) * jnp.float32(1.0 / 127.0),
+            jnp.float32(2.0**-24),
+        )
+        inv_xs = (jnp.float32(1.0) / xs).astype(jnp.bfloat16)
+        xq = jnp.clip(
+            jnp.rint((x_in * inv_xs).astype(jnp.float32)), -127.0, 127.0
+        ).astype(jnp.int8)
+        xq_chunks = xq.reshape(num_m_chunks, m_chunk, orig_k)
+        xs_chunks = xs.reshape(num_m_chunks, m_chunk, 1)
+
+        gu_ws_2d = _recover_2d_scales(w_gu_scale, n_groups_in)
+        gu_wz_2d = _recover_2d_scales(w_gu_zp, n_groups_in)
+        dn_ws_2d = _recover_2d_scales(w_dn_scale, n_groups_mid)
+        dn_wz_2d = _recover_2d_scales(w_dn_zp, n_groups_mid)
+
+        def _half_body(h_idx, out_acc):
+            col_off = h_idx * half_packed_cols
+            grp_off = h_idx * half_groups
+            w_gu_h = jax.lax.dynamic_slice(
+                w_gu_pack, (0, 0, col_off), (n_groups_in, half_gs_in, half_packed_cols)
+            )
+            ws_gu_h = jax.lax.dynamic_slice(
+                gu_ws_2d, (0, col_off), (n_groups_in, half_packed_cols)
+            )
+            wz_gu_h = jax.lax.dynamic_slice(
+                gu_wz_2d, (0, col_off), (n_groups_in, half_packed_cols)
+            )
+            wg_h, wu_h, sg_h, su_h = _pallas_unpack_perchannel_int8_swiglu(
+                w_gu_h, ws_gu_h, wz_gu_h, half_bn=half_bn
+            )
+
+            w_dn_h = jax.lax.dynamic_slice(
+                w_dn_pack, (grp_off, 0, 0), (half_groups, half_gs_mid, orig_k)
+            )
+            ws_dn_h = jax.lax.dynamic_slice(
+                dn_ws_2d, (grp_off, 0), (half_groups, orig_k)
+            )
+            wz_dn_h = jax.lax.dynamic_slice(
+                dn_wz_2d, (grp_off, 0), (half_groups, orig_k)
+            )
+            wd_h, sd_h = _pallas_unpack_perchannel_int8(w_dn_h, ws_dn_h, wz_dn_h)
+
+            def _chunk_body(_, triple):
+                xq_c, xs_c, acc_c = triple
+                dot_g = jax.lax.dot_general(
+                    xq_c,
+                    wg_h,
+                    (((1,), (0,)), ((), ())),
+                    preferred_element_type=jnp.int32,
+                )
+                dot_u = jax.lax.dot_general(
+                    xq_c,
+                    wu_h,
+                    (((1,), (0,)), ((), ())),
+                    preferred_element_type=jnp.int32,
+                )
+                gv = (dot_g.astype(jnp.float32) * sg_h[None, :]) * xs_c
+                uv = (dot_u.astype(jnp.float32) * su_h[None, :]) * xs_c
+                h_c = gv * jax.nn.sigmoid(gv) * uv
+                h_amax = jnp.max(jnp.abs(h_c), axis=-1, keepdims=True)
+                hs_c = jnp.maximum(
+                    h_amax * jnp.float32(1.0 / 127.0), jnp.float32(2.0**-24)
+                )
+                hq_c = jnp.clip(
+                    jnp.rint(h_c * (jnp.float32(1.0) / hs_c)), -127.0, 127.0
+                ).astype(jnp.int8)
+                dot_d = jax.lax.dot_general(
+                    hq_c,
+                    wd_h,
+                    (((1,), (0,)), ((), ())),
+                    preferred_element_type=jnp.int32,
+                )
+                d_c = (dot_d.astype(jnp.float32) * sd_h[None, :]) * hs_c
+                return None, (acc_c.astype(jnp.float32) + d_c).astype(x.dtype)
+
+            _, updated = jax.lax.scan(
+                _chunk_body, None, (xq_chunks, xs_chunks, out_acc)
+            )
+            return updated
+
+        init_acc = jnp.zeros((num_m_chunks, m_chunk, orig_k), dtype=x.dtype)
+        final_acc = jax.lax.fori_loop(0, 2, _half_body, init_acc)
+        return final_acc.reshape(orig_m, orig_k)
 
 
 @jax.jit(

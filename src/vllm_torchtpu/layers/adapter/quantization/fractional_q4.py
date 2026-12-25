@@ -52,6 +52,7 @@ from vllm_torchtpu.kernels.quantized_matmul.fractional_q4_kernel import (
     default_groups_per_step,
     fractional_q4_matmul_packed,
     fractional_q4_matmul_w4a8_swiglu,
+    fractional_q4_mlp_w4a8_prefill,
 )
 from vllm_torchtpu.layers.adapter.quantization.configs import (
     VllmQuantConfig,
@@ -81,6 +82,7 @@ _UNQUANTIZED_SUBSTRINGS = (
 _fq4_w4a8_op: Callable | None = None
 _fq4_w4a16_op: Callable | None = None
 _fq4_w4a8_swiglu_op: Callable | None = None
+_fq4_w4a8_mlp_prefill_op: Callable | None = None
 _fq4_op_lock = Lock()
 
 
@@ -115,13 +117,28 @@ def _fq4_w4a16_jax(
     )
 
 
+def _fq4_w4a8_mlp_prefill_jax(
+    x: jax.Array,
+    w_gu_pack: jax.Array,
+    w_gu_scale: jax.Array,
+    w_gu_zp: jax.Array,
+    w_dn_pack: jax.Array,
+    w_dn_scale: jax.Array,
+    w_dn_zp: jax.Array,
+) -> jax.Array:
+    return fractional_q4_mlp_w4a8_prefill(
+        x, w_gu_pack, w_gu_scale, w_gu_zp, w_dn_pack, w_dn_scale, w_dn_zp
+    )
+
+
 def _ensure_fq4_ops() -> None:
-    """Register W4A8, fused SwiGLU W4A8, and W4A16 Pallas custom ops outside Dynamo."""
-    global _fq4_w4a8_op, _fq4_w4a16_op, _fq4_w4a8_swiglu_op
+    """Register W4A8, fused SwiGLU W4A8, chunked prefill MLP, and W4A16 ops outside Dynamo."""
+    global _fq4_w4a8_op, _fq4_w4a16_op, _fq4_w4a8_swiglu_op, _fq4_w4a8_mlp_prefill_op
     if (
         _fq4_w4a8_op is not None
         and _fq4_w4a16_op is not None
         and _fq4_w4a8_swiglu_op is not None
+        and _fq4_w4a8_mlp_prefill_op is not None
     ):
         return
     with _fq4_op_lock:
@@ -149,6 +166,21 @@ def _ensure_fq4_ops() -> None:
 
             op.register_fake(_fake_w4a8_swiglu)
             _fq4_w4a8_swiglu_op = op
+        if _fq4_w4a8_mlp_prefill_op is None:
+            op = pallas.jax_op(
+                "pallas::fractional_q4_w4a8_mlp_prefill", _fq4_w4a8_mlp_prefill_jax
+            )
+
+            def _fake_w4a8_mlp_prefill(
+                x, w_gu_pack, w_gu_scale, w_gu_zp, w_dn_pack, w_dn_scale, w_dn_zp
+            ):
+                del w_gu_pack, w_gu_scale, w_gu_zp, w_dn_scale, w_dn_zp
+                return torch.empty(
+                    x.shape[0], w_dn_pack.shape[2], dtype=x.dtype, device=x.device
+                )
+
+            op.register_fake(_fake_w4a8_mlp_prefill)
+            _fq4_w4a8_mlp_prefill_op = op
         if _fq4_w4a16_op is None:
             op = pallas.jax_op("pallas::fractional_q4_w4a16", _fq4_w4a16_jax)
 
@@ -160,6 +192,61 @@ def _ensure_fq4_ops() -> None:
 
             op.register_fake(_fake_w4a16)
             _fq4_w4a16_op = op
+
+
+def _get_fq4_mlp_prefill_op() -> Callable:
+    op = _fq4_w4a8_mlp_prefill_op
+    if op is None:
+        _ensure_fq4_ops()
+        op = _fq4_w4a8_mlp_prefill_op
+    assert op is not None
+    return op
+
+
+def fractional_q4_fused_mlp_prefill(
+    x: torch.Tensor,
+    gate_up_layer: torch.nn.Module,
+    down_layer: torch.nn.Module,
+) -> torch.Tensor | None:
+    """Run memory-bounded fused gate_up+SiLU*up+down_proj on large prefill buckets.
+
+    Returns None when shapes or env flags do not qualify so callers fall back
+    transparently to the standard decode/medium-batch path.
+    """
+    if os.environ.get("VLLM_TPU_FQ4_FUSED_MLP_PREFILL", "1") != "1":
+        return None
+    if os.environ.get("VLLM_TPU_FQ4_EXACT_PREFILL", "0") == "1":
+        return None
+    if not getattr(gate_up_layer, "_fq4_fused_swiglu", False):
+        return None
+    if getattr(down_layer, "tp_size", 1) != 1 or getattr(down_layer, "bias", None) is not None:
+        return None
+    if not (
+        hasattr(gate_up_layer, "weight_packed")
+        and hasattr(down_layer, "weight_packed")
+    ):
+        return None
+    x_2d = x.reshape(-1, x.shape[-1])
+    orig_m, orig_k = int(x_2d.shape[0]), int(x_2d.shape[1])
+    if orig_m < 4096 or (orig_m % 1024) != 0:
+        return None
+    n_half = int(gate_up_layer.weight_packed.shape[2]) // 2
+    if (
+        (n_half % (2 * SWIGLU_PAIR_HALF_BN)) != 0
+        or ((n_half // 2) % GROUP_SIZE) != 0
+        or int(down_layer.weight_packed.shape[2]) != orig_k
+    ):
+        return None
+    out_2d = _get_fq4_mlp_prefill_op()(
+        x_2d,
+        gate_up_layer.weight_packed,
+        gate_up_layer.weight_scale,
+        gate_up_layer.weight_offset,
+        down_layer.weight_packed,
+        down_layer.weight_scale,
+        down_layer.weight_offset,
+    )
+    return out_2d.reshape(x.shape)
 
 
 def _get_fq4_swiglu_op() -> Callable:
