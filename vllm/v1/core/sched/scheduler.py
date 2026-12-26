@@ -386,6 +386,28 @@ class Scheduler(SchedulerInterface):
         self.spec_max_concurrency: int | None = (
             spec_max_c if (self.num_spec_tokens > 0 and spec_max_c > 0) else None
         )
+        spec_budget = int(os.environ.get("VLLM_TPU_SPEC_TOKEN_BUDGET", "0"))
+        self.spec_token_budget: int = (
+            spec_budget if (self.num_spec_tokens > 0 and spec_budget > 0) else 0
+        )
+        native_blk: int | None = None
+        if speculative_config is not None and speculative_config.draft_model_config:
+            draft_hf_cfg = getattr(
+                speculative_config.draft_model_config, "hf_config", None
+            )
+            if draft_hf_cfg is not None:
+                native_blk = getattr(draft_hf_cfg, "block_size", None)
+                if native_blk is None:
+                    dflash_cfg = getattr(draft_hf_cfg, "dflash_config", None)
+                    if isinstance(dflash_cfg, dict):
+                        native_blk = dflash_cfg.get("block_size")
+        sched_window = self.num_spec_tokens + 1
+        if native_blk is not None:
+            self._spec_native_block_size = min(int(native_blk), sched_window)
+        elif sched_window > 16:
+            self._spec_native_block_size = 16
+        else:
+            self._spec_native_block_size = max(2, sched_window)
 
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
 
@@ -874,14 +896,27 @@ class Scheduler(SchedulerInterface):
         # starving other requests of the token budget. When it is the only
         # request there is nobody to starve, so let it use the whole budget.
         num_running, num_waiting = self.get_request_counts()
+        active_reqs = num_running + num_waiting
+        adaptive_blk = self._adaptive_draft_block_size(active_reqs)
         disable_spec_this_step = (
             self.spec_max_concurrency is not None
-            and (num_running + num_waiting) > self.spec_max_concurrency
-        )
+            and active_reqs > self.spec_max_concurrency
+        ) or (self.spec_token_budget > 0 and active_reqs > 0 and adaptive_blk <= 1)
         if disable_spec_this_step:
             for _req in self.running:
                 if _req.spec_token_ids:
                     _req.spec_token_ids = []
+        elif self.spec_token_budget > 0 and active_reqs > 0:
+            if adaptive_blk < self._spec_native_block_size:
+                step_spec_cap = adaptive_blk - 1
+            else:
+                step_spec_cap = max(
+                    self._spec_native_block_size - 1,
+                    self.spec_token_budget // active_reqs - 1,
+                )
+            for _req in self.running:
+                if len(_req.spec_token_ids) > step_spec_cap:
+                    _req.spec_token_ids = _req.spec_token_ids[:step_spec_cap]
         long_prefill_token_threshold = self._effective_long_prefill_threshold(
             num_running + num_waiting
         )
@@ -2008,16 +2043,37 @@ class Scheduler(SchedulerInterface):
 
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
-        if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
-            num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
-                len(num_scheduled_tokens)
-            ]
-        if disable_spec_this_step or (
-            self.spec_max_concurrency is not None
-            and len(num_scheduled_tokens) > self.spec_max_concurrency
+        scheduled_reqs_count = len(num_scheduled_tokens)
+        if self.dynamic_sd_lookup is not None and scheduled_reqs_count > 0:
+            num_spec_tokens_to_schedule = self.dynamic_sd_lookup[scheduled_reqs_count]
+        sched_blk = self._adaptive_draft_block_size(scheduled_reqs_count)
+        if (
+            disable_spec_this_step
+            or (
+                self.spec_max_concurrency is not None
+                and scheduled_reqs_count > self.spec_max_concurrency
+            )
+            or (
+                self.spec_token_budget > 0
+                and scheduled_reqs_count > 0
+                and sched_blk <= 1
+            )
         ):
             drafts_needed = False
             num_spec_tokens_to_schedule = 0
+        elif self.spec_token_budget > 0 and scheduled_reqs_count > 0:
+            if sched_blk < self._spec_native_block_size:
+                num_spec_tokens_to_schedule = min(
+                    num_spec_tokens_to_schedule, sched_blk - 1
+                )
+            elif (
+                scheduled_reqs_count * (1 + num_spec_tokens_to_schedule)
+                > self.spec_token_budget
+            ):
+                num_spec_tokens_to_schedule = min(
+                    num_spec_tokens_to_schedule,
+                    self._spec_native_block_size - 1,
+                )
 
         # Collect per-request runtime speculative overrides (spec_k / tree_dflash2).
         spec_control_overrides: dict[str, dict[str, int | bool | None]] | None = None
@@ -2120,6 +2176,19 @@ class Scheduler(SchedulerInterface):
         ):
             self._idle_step = scheduler_output
         return scheduler_output
+
+    def _adaptive_draft_block_size(self, num_reqs: int) -> int:
+        """Largest power-of-two block size <= native block size fitting within
+        ``VLLM_TPU_SPEC_TOKEN_BUDGET``, or 0 when even block_size=2 exceeds it.
+        """
+        if self.spec_token_budget <= 0 or num_reqs <= 0:
+            return self._spec_native_block_size
+        blk = self._spec_native_block_size
+        while blk >= 2:
+            if num_reqs * blk <= self.spec_token_budget:
+                return blk
+            blk //= 2
+        return 0
 
     def _build_kv_connector_meta(
         self, connector: KVConnectorBase_V1, scheduler_output: SchedulerOutput
