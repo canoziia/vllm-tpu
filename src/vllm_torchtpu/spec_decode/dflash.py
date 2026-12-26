@@ -605,6 +605,9 @@ class DFlashProposer:
         """
         runner = self.runner
         cap = max(runner.num_reqs_max_model_len, runner.num_reqs_most_model_len or 0)
+        budget = self._spec_token_budget()
+        if budget > 0:
+            cap = min(cap, max(1, budget // 2))
         spec_max_c = int(os.environ.get("VLLM_TPU_SPEC_MAX_CONCURRENCY", "0"))
         if spec_max_c > 0:
             cap = min(cap, spec_max_c)

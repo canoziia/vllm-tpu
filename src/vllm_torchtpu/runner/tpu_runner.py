@@ -8553,20 +8553,24 @@ class TPUModelRunner(GPUModelRunner):
         return k
 
     def _effective_max_spec_reqs(self) -> int:
-        max_reqs = self.max_num_reqs
-        spec_max_c = int(os.environ.get("VLLM_TPU_SPEC_MAX_CONCURRENCY", "0"))
-        if spec_max_c > 0:
+        raw_cap = self._effective_raw_max_spec_reqs()
+        if raw_cap < self.max_num_reqs:
             # Round up to the smallest compiled request bucket (e.g. 8 on TPU)
             # so c <= 4 requests still precompile the num_reqs=8 verify bucket.
             padded_cap = min(
-                (p for p in self.num_reqs_paddings if p >= spec_max_c),
+                (p for p in self.num_reqs_paddings if p >= raw_cap),
                 default=self.max_num_reqs,
             )
-            max_reqs = min(max_reqs, padded_cap)
-        return max_reqs
+            return min(self.max_num_reqs, padded_cap)
+        return self.max_num_reqs
 
     def _effective_raw_max_spec_reqs(self) -> int:
         max_reqs = self.max_num_reqs
+        spec_budget = int(os.environ.get("VLLM_TPU_SPEC_TOKEN_BUDGET", "0"))
+        if spec_budget > 0:
+            # Minimum valid draft block_size is 2 (K=1), so c > budget // 2
+            # automatically disables speculative decoding.
+            max_reqs = min(max_reqs, max(1, spec_budget // 2))
         spec_max_c = int(os.environ.get("VLLM_TPU_SPEC_MAX_CONCURRENCY", "0"))
         if spec_max_c > 0:
             max_reqs = min(max_reqs, spec_max_c)
