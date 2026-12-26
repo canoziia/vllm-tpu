@@ -1,0 +1,591 @@
+From: canoziia <canoziia@users.noreply.github.com>
+Subject: [PATCH] lmcache: TPU multi-group engine_driven POSIX SHM transfer (Global INT4 + SWA BF16)
+
+Adds a fixed-shape multi-group TPU transfer backend for engine_driven POSIX SHM
+(L1 host RAM) and fs_native (L2 disk) caching on Google TPU:
+- TPUMultiGroupTransferHelper gathers/scatters fixed-length chunks per object
+  group (zero dynamic XLA shapes, zero recompilation), synchronizing via
+  torch.accelerator.synchronize().
+- Bypasses CUDA-specific view edits and format discovery for TPU tensors while
+  reading sliding-window sizes from vLLM KVCacheGroup.manager_config.params and
+  providing a get_kv_cache_spec_kind fallback for newer vLLM releases.
+- Registers all TPU object groups (Global INT4 int16 + Target/Draft SWA BF16)
+  with AttnWindowDesc so SWA windows and historical checkpoints persist in
+  L1/L2 and restore cleanly after HBM eviction or server restarts.
+
+diff --git a/lmcache/integration/vllm/kv_cache_group_edits.py b/lmcache/integration/vllm/kv_cache_group_edits.py
+index 465e4d4..57d218f 100644
+--- a/lmcache/integration/vllm/kv_cache_group_edits.py
++++ b/lmcache/integration/vllm/kv_cache_group_edits.py
+@@ -46,11 +46,25 @@ from vllm.v1.kv_cache_interface import (
+     KVCacheConfig,
+     KVCacheSpec,
+     KVCacheSpecKind,
+-    get_kv_cache_spec_kind,
+ )
+ import torch
+ 
+ # First Party
++
++try:
++    from vllm.v1.kv_cache_interface import get_kv_cache_spec_kind
++except ImportError:
++    def get_kv_cache_spec_kind(kv_cache_spec: KVCacheSpec) -> KVCacheSpecKind:
++        if getattr(kv_cache_spec, "is_mamba", False) or type(kv_cache_spec).__name__ == "MambaSpec":
++            return KVCacheSpecKind.MAMBA
++        if type(kv_cache_spec).__name__ in ("MLAAttentionSpec", "SlidingWindowMLASpec"):
++            return KVCacheSpecKind.MLA_ATTENTION
++        if getattr(kv_cache_spec, "sliding_window", None) is not None:
++            return KVCacheSpecKind.SLIDING_WINDOW
++        if any(cls.__name__ == "AttentionSpec" for cls in type(kv_cache_spec).__mro__):
++            return KVCacheSpecKind.FULL_ATTENTION
++        return KVCacheSpecKind.UNKNOWN
++
+ from lmcache.integration.vllm.kv_cache_groups import is_prefix_cacheable_spec
+ from lmcache.logging import init_logger
+ from lmcache.v1.gpu_connector.utils import LayoutHints
+@@ -705,6 +719,8 @@ def apply_kv_cache_group_edits(
+     validate_kv_cache_groups(kv_cache_config)
+     if kv_cache_config is None:
+         return dict(kv_caches)
++    if any(isinstance(v, torch.Tensor) and v.device.type == "tpu" for v in kv_caches.values()):
++        return dict(kv_caches)
+ 
+     edited = dict(kv_caches)
+     counts: Counter[str] = Counter()
+diff --git a/lmcache/integration/vllm/kv_cache_groups.py b/lmcache/integration/vllm/kv_cache_groups.py
+index 22aad19..937a98b 100644
+--- a/lmcache/integration/vllm/kv_cache_groups.py
++++ b/lmcache/integration/vllm/kv_cache_groups.py
+@@ -114,12 +114,16 @@ def _resolve_per_layer_sw_sizes(
+         spec = getattr(group, "kv_cache_spec", None)
+         if spec is None:
+             continue
+-        # ``UniformTypeKVCacheSpecs`` carries per-layer specs in
+-        # ``kv_cache_specs``; other specs apply to all of the group's layers.
++        mgr_params = getattr(getattr(group, "manager_config", None), "params", None)
++        group_sw = getattr(mgr_params, "sliding_window", None)
+         per_layer_specs = getattr(spec, "kv_cache_specs", None)
+         for name in group.layer_names:
+-            layer_spec = per_layer_specs[name] if per_layer_specs else spec
+-            if _is_sliding_window_spec(layer_spec):
++            if name not in layer_to_idx:
++                continue
++            layer_spec = per_layer_specs[name] if isinstance(per_layer_specs, dict) else spec
++            if group_sw is not None and int(group_sw) > 0:
++                per_layer_sw_size[layer_to_idx[name]] = int(group_sw)
++            elif _is_sliding_window_spec(layer_spec):
+                 per_layer_sw_size[layer_to_idx[name]] = layer_spec.sliding_window
+             elif _is_cachable_mamba_spec(layer_spec):
+                 per_layer_sw_size[layer_to_idx[name]] = layer_spec.block_size
+@@ -288,6 +292,7 @@ def create_engine_group_infos_from_vllm(
+         order used by store/retrieve block IDs.
+     """
+     # First Party
++    import torch
+     from lmcache.utils import EngineType
+     from lmcache.v1.gpu_connector.utils import (
+         normalize_and_discover_per_layer_formats,
+@@ -311,6 +316,67 @@ def create_engine_group_infos_from_vllm(
+         else ()
+     )
+ 
++    if any(
++        isinstance(v, torch.Tensor) and v.device.type == "tpu"
++        for v in per_layer_discoverable_kv_caches
++    ):
++        num_layers = len(per_layer_discoverable_kv_caches)
++        if not vllm_groups:
++            buckets: dict[tuple[tuple[int, ...], torch.dtype], list[int]] = {}
++            for idx, tensor in enumerate(per_layer_discoverable_kv_caches):
++                assert isinstance(tensor, torch.Tensor)
++                key = (tuple(int(d) for d in tensor.shape[1:]), tensor.dtype)
++                buckets.setdefault(key, []).append(idx)
++            return [
++                EngineGroupInfo(
++                    engine_group_id=0,
++                    layer_indices=tuple(indices),
++                    tokens_per_block=0,
++                    sw_size_tokens=-1,
++                )
++                for indices in buckets.values()
++            ]
++        per_layer_sw_size = _resolve_per_layer_sw_sizes(
++            vllm_groups, layer_to_idx, num_layers
++        )
++        per_layer_recurrent = _resolve_per_layer_recurrent(
++            vllm_groups, layer_to_idx, num_layers
++        )
++        tpu_infos: list[EngineGroupInfo] = []
++        for engine_group_id, group in enumerate(vllm_groups):
++            if (not getattr(group, 'prefix_cacheable', True) or not getattr(group, 'enable_kv_transfer', True) or not is_prefix_cacheable_spec(group.kv_cache_spec)):
++                logger.info(
++                    "Excluding non-prefix-cacheable TPU engine group %d (%s, %d layers)",
++                    engine_group_id,
++                    type(group.kv_cache_spec).__name__,
++                    len(group.layer_names),
++                )
++                continue
++            tpb = get_tokens_per_block(group.kv_cache_spec, dcp_size)
++            buckets_g: dict[tuple[tuple[int, ...], torch.dtype], list[int]] = {}
++            for name in group.layer_names:
++                if name not in layer_to_idx:
++                    continue
++                idx = layer_to_idx[name]
++                tensor = per_layer_discoverable_kv_caches[idx]
++                assert isinstance(tensor, torch.Tensor)
++                key = (tuple(int(d) for d in tensor.shape[1:]), tensor.dtype)
++                buckets_g.setdefault(key, []).append(idx)
++            for indices in buckets_g.values():
++                tpu_infos.append(
++                    EngineGroupInfo(
++                        engine_group_id=engine_group_id,
++                        layer_indices=tuple(indices),
++                        tokens_per_block=tpb,
++                        sw_size_tokens=_merge_layer_sw_sizes(per_layer_sw_size, indices),
++                        extra_object_group_tag=0,
++                        recurrent_state=_merge_layer_recurrent(
++                            per_layer_recurrent, indices
++                        ),
++                    )
++                )
++        return tpu_infos
++
+     layer_index_groups = [
+         [layer_to_idx[name] for name in group.layer_names] for group in vllm_groups
+     ]
+diff --git a/lmcache/v1/multiprocess/transfer_context/tpu_transfer.py b/lmcache/v1/multiprocess/transfer_context/tpu_transfer.py
+new file mode 100644
+index 0000000..7463996
+--- /dev/null
++++ b/lmcache/v1/multiprocess/transfer_context/tpu_transfer.py
+@@ -0,0 +1,248 @@
++# SPDX-License-Identifier: Apache-2.0
++"""TPU multi-group engine-driven transfer helper (HBM <-> POSIX SHM).
++
++Supports heterogeneous paged KV cache layouts on TPU (for example,
++INT4 packed Global attention in ``int16`` + BF16 Sliding-Window attention
++in ``bfloat16``) using fixed-shape per-chunk gather/scatter so TorchTPU / XLA
++never recompiles on dynamic prompt lengths.
++"""
++
++from __future__ import annotations
++
++from collections.abc import Sequence
++from dataclasses import dataclass
++import math
++from typing import Any
++
++import torch
++
++from lmcache.logging import init_logger
++from lmcache.v1.distributed.api import MemoryLayoutDesc
++from lmcache.v1.multiprocess.group_view import EngineGroupInfo
++
++logger = init_logger(__name__)
++
++
++@dataclass(frozen=True)
++class TPUObjectGroupSpec:
++    """Descriptor for one homogeneous TPU KV cache object group."""
++
++    group_id: int
++    engine_group_id: int
++    layer_indices: tuple[int, ...]
++    layer_tensors: tuple[torch.Tensor, ...]
++    tokens_per_block: int
++    blocks_per_chunk: int
++    sw_size_tokens: int
++    sw_size_chunks: int
++    chunk_shape: tuple[int, ...]
++    single_block_shape: tuple[int, ...]
++    dtype: torch.dtype
++    dtype_str: str
++
++
++class TPUMultiGroupTransferHelper:
++    """Fixed-shape multi-group HBM <-> SHM transfer helper for TPU workers."""
++
++    def __init__(
++        self,
++        kv_caches: dict[str, torch.Tensor],
++        engine_group_infos: Sequence[EngineGroupInfo],
++        lmcache_chunk_size: int,
++    ) -> None:
++        if lmcache_chunk_size <= 0:
++            raise ValueError(f"lmcache_chunk_size must be positive, got {lmcache_chunk_size}")
++        if not engine_group_infos:
++            raise ValueError("TPUMultiGroupTransferHelper requires non-empty engine_group_infos")
++
++        kv_list = list(kv_caches.values())
++        self.lmcache_chunk_size = int(lmcache_chunk_size)
++        self.groups: list[TPUObjectGroupSpec] = []
++        self.device: torch.device | None = None
++
++        for gid, info in enumerate(engine_group_infos):
++            tensors = tuple(kv_list[idx] for idx in info.layer_indices)
++            if not tensors:
++                raise ValueError(f"TPU engine group {gid} has no tensors")
++            first = tensors[0]
++            if self.device is None:
++                self.device = first.device
++            tail_shape = tuple(int(d) for d in first.shape[1:])
++            dtype = first.dtype
++            for t in tensors[1:]:
++                if tuple(int(d) for d in t.shape[1:]) != tail_shape or t.dtype != dtype:
++                    raise ValueError(
++                        f"TPU object group {gid} has mismatched layer shapes/dtypes: "
++                        f"{tuple(t.shape)} ({t.dtype}) vs (*, {tail_shape}) ({dtype})"
++                    )
++            tpb = int(info.tokens_per_block)
++            if tpb <= 0:
++                tpb = int(first.shape[1])
++            if lmcache_chunk_size % tpb != 0:
++                raise ValueError(
++                    f"lmcache_chunk_size={lmcache_chunk_size} is not divisible by "
++                    f"tokens_per_block={tpb} for group {gid}"
++                )
++            bpc = lmcache_chunk_size // tpb
++            sw_tokens = int(info.sw_size_tokens)
++            sw_chunks = math.ceil(sw_tokens / lmcache_chunk_size) if sw_tokens > 0 else -1
++            chunk_shape = (len(tensors), bpc, *tail_shape)
++            single_block_shape = (len(tensors), 1, *tail_shape)
++            dtype_str = str(dtype).split(".")[-1]
++            self.groups.append(
++                TPUObjectGroupSpec(
++                    group_id=gid,
++                    engine_group_id=int(info.engine_group_id),
++                    layer_indices=tuple(info.layer_indices),
++                    layer_tensors=tensors,
++                    tokens_per_block=tpb,
++                    blocks_per_chunk=bpc,
++                    sw_size_tokens=sw_tokens,
++                    sw_size_chunks=sw_chunks,
++                    chunk_shape=chunk_shape,
++                    single_block_shape=single_block_shape,
++                    dtype=dtype,
++                    dtype_str=dtype_str,
++                )
++            )
++
++        assert self.device is not None
++        self.num_layers = sum(len(g.layer_tensors) for g in self.groups)
++        self.group_layouts: list[tuple[list[list[int]], list[str]]] = [
++            ([list(g.chunk_shape)], [g.dtype_str]) for g in self.groups
++        ]
++        self.attn_window_chunks: list[int] = [g.sw_size_chunks for g in self.groups]
++        self.blocks_per_chunk: list[int] = [g.blocks_per_chunk for g in self.groups]
++
++        logger.info(
++            "Initialized TPUMultiGroupTransferHelper: device=%s, chunk_size=%d, groups=%s",
++            self.device,
++            self.lmcache_chunk_size,
++            [
++                (
++                    f"g{g.group_id}(eg={g.engine_group_id}, layers={len(g.layer_tensors)}, "
++                    f"bpc={g.blocks_per_chunk}, shape={g.chunk_shape}, dtype={g.dtype_str}, "
++                    f"sw_chunks={g.sw_size_chunks})"
++                )
++                for g in self.groups
++            ],
++        )
++
++    def layout_desc(self, gid: int = 0) -> MemoryLayoutDesc:
++        g = self.groups[gid]
++        return MemoryLayoutDesc(shapes=[torch.Size(g.chunk_shape)], dtypes=[g.dtype])
++
++    @staticmethod
++    def _sync_device(device: torch.device) -> None:
++        if device.type == "tpu":
++            torch.accelerator.synchronize()
++
++    @torch.inference_mode()
++    def store_multigroup(
++        self,
++        group_objs: Sequence[Sequence[Any]],
++        block_ids: Sequence[Sequence[int]],
++        num_chunks: int,
++    ) -> None:
++        """Gather full chunks from TPU HBM and write them into SHM memory objects."""
++        if len(group_objs) != len(self.groups):
++            raise ValueError(
++                f"Expected {len(self.groups)} object groups in STORE, got {len(group_objs)}"
++            )
++        device = self.device
++        assert device is not None
++
++        for gid, mem_objs in enumerate(group_objs):
++            group = self.groups[gid]
++            bpc = group.blocks_per_chunk
++            g_bids = block_ids[gid]
++            if len(g_bids) < num_chunks * bpc:
++                raise ValueError(
++                    f"TPU STORE block_ids underflow for group {gid}: "
++                    f"got {len(g_bids)}, need {num_chunks * bpc}"
++                )
++            for chunk_idx in range(min(num_chunks, len(mem_objs))):
++                mem_obj = mem_objs[chunk_idx]
++                if mem_obj is None:
++                    continue
++                chunk_bids = g_bids[chunk_idx * bpc : (chunk_idx + 1) * bpc]
++                # Skip all-null chunks (block_id 0 is vLLM's null block).
++                if not any(chunk_bids):
++                    continue
++                idx_dev = torch.tensor(chunk_bids, dtype=torch.int64, device=device)
++                staged_dev = torch.stack(
++                    [t.index_select(0, idx_dev) for t in group.layer_tensors],
++                    dim=0,
++                )
++                staged_cpu = staged_dev.to("cpu")
++                dst = mem_obj.tensor.view(group.dtype).view(group.chunk_shape)
++                dst.copy_(staged_cpu)
++
++    @torch.inference_mode()
++    def retrieve_multigroup(
++        self,
++        group_objs: Sequence[Sequence[Any]],
++        block_ids: Sequence[Sequence[int]],
++        num_chunks: int,
++        skip_first_n_tokens: int = 0,
++    ) -> None:
++        """Read SHM memory objects and scatter them into TPU HBM paged KV blocks."""
++        if len(group_objs) != len(self.groups):
++            raise ValueError(
++                f"Expected {len(self.groups)} object groups in RETRIEVE, got {len(group_objs)}"
++            )
++        device = self.device
++        assert device is not None
++        did_write = False
++
++        for gid, mem_objs in enumerate(group_objs):
++            group = self.groups[gid]
++            bpc = group.blocks_per_chunk
++            g_bids = block_ids[gid]
++            if len(g_bids) < num_chunks * bpc:
++                raise ValueError(
++                    f"TPU RETRIEVE block_ids underflow for group {gid}: "
++                    f"got {len(g_bids)}, need {num_chunks * bpc}"
++                )
++            skip_blocks = max(0, int(skip_first_n_tokens)) // group.tokens_per_block
++
++            for chunk_idx in range(min(num_chunks, len(mem_objs))):
++                mem_obj = mem_objs[chunk_idx]
++                if mem_obj is None:
++                    continue
++                chunk_start = chunk_idx * bpc
++                chunk_end = chunk_start + bpc
++                if chunk_end <= skip_blocks:
++                    continue
++                chunk_bids = g_bids[chunk_start:chunk_end]
++                if not any(chunk_bids):
++                    continue
++
++                local_skip = max(0, skip_blocks - chunk_start)
++                src_cpu = mem_obj.tensor.view(group.dtype).view(group.chunk_shape)
++
++                # Fast fixed-shape path: all blocks in chunk are valid and non-null.
++                if local_skip == 0 and all(b > 0 for b in chunk_bids):
++                    idx_dev = torch.tensor(chunk_bids, dtype=torch.int64, device=device)
++                    staged_dev = src_cpu.to(device)
++                    for layer_idx, t in enumerate(group.layer_tensors):
++                        t.index_copy_(0, idx_dev, staged_dev[layer_idx])
++                    did_write = True
++                else:
++                    # Partial-chunk or mixed-null fallback: copy one block at a time
++                    # using fixed shape (1,) so XLA compiles at most 1 extra shape.
++                    for j in range(local_skip, bpc):
++                        bid = int(chunk_bids[j])
++                        if bid <= 0:
++                            continue
++                        idx_one = torch.tensor([bid], dtype=torch.int64, device=device)
++                        blk_dev = src_cpu[:, j : j + 1].contiguous().to(device)
++                        for layer_idx, t in enumerate(group.layer_tensors):
++                            t.index_copy_(0, idx_one, blk_dev[layer_idx])
++                        did_write = True
++
++        if did_write:
++            self._sync_device(device)
++
++    def close(self) -> None:
++        pass
+diff --git a/lmcache/v1/multiprocess/transfer_context/worker_transfer.py b/lmcache/v1/multiprocess/transfer_context/worker_transfer.py
+index 7485223..2545da4 100644
+--- a/lmcache/v1/multiprocess/transfer_context/worker_transfer.py
++++ b/lmcache/v1/multiprocess/transfer_context/worker_transfer.py
+@@ -688,6 +688,7 @@ class EngineDrivenTransferContext(TransferContext):
+         self._layout_hints: LayoutHints | None = None
+         self._engine_kv_format: Any = None
+         self._local_cache_context: Any = None
++        self._tpu_transfer_helper: Any = None
+         self._lmcache_chunk_size: int = 0
+         self._local_transfer_lock = threading.Lock()
+         self._zmq_lock = threading.Lock()
+@@ -719,6 +720,85 @@ class EngineDrivenTransferContext(TransferContext):
+         engine_type: EngineType = EngineType.VLLM,
+     ) -> None:
+         """Register KV caches with the non-GPU context server."""
++        has_tpu = any(get_device(v).type == "tpu" for v in kv_caches.values())
++        if has_tpu and engine_group_infos:
++            from lmcache.v1.multiprocess.transfer_context.tpu_transfer import (
++                TPUMultiGroupTransferHelper,
++            )
++
++            lmcache_chunk_size = int(
++                req_client.get_chunk_size().result(timeout=mq_timeout)
++            )
++            self._lmcache_chunk_size = lmcache_chunk_size
++            self._layout_hints = layout_hints
++
++            tpu_helper = TPUMultiGroupTransferHelper(
++                kv_caches, engine_group_infos, lmcache_chunk_size
++            )
++            hinted_rank = (layout_hints or {}).get("mp_worker_rank")
++            worker_rank = 0
++            if hinted_rank is not None:
++                try:
++                    r_val = int(hinted_rank)
++                    if 0 <= r_val < world_size:
++                        worker_rank = r_val
++                except (TypeError, ValueError):
++                    pass
++
++            g0 = tpu_helper.groups[0]
++            future = req_client.register_kv_cache_engine_driven_context(
++                RegisterEngineDrivenContextPayload(
++                    instance_id=instance_id,
++                    model_name=model_name,
++                    world_size=world_size,
++                    block_size=int(g0.tokens_per_block),
++                    num_layers=int(tpu_helper.num_layers),
++                    hidden_dim_size=1,
++                    dtype_str=g0.dtype_str,
++                    use_mla=False,
++                    num_physical_slots=lmcache_chunk_size,
++                    group_layouts=tpu_helper.group_layouts,
++                    attn_window_chunks=list(tpu_helper.attn_window_chunks),
++                    worker_rank=worker_rank,
++                )
++            )
++            response = future.result(timeout=mq_timeout)
++            shm_name = ""
++            pool_size = 0
++            if isinstance(response, RegisterEngineDrivenContextResponse):
++                shm_name = response.shm_name
++                pool_size = response.pool_size
++            if not shm_name or pool_size <= 0:
++                tpu_helper.close()
++                raise RuntimeError(
++                    "Multi-group TPU engine_driven mode requires SHM transport "
++                    "(--supported-transfer-mode=engine_driven --no-l1-use-lazy "
++                    "--shm-name=<name> on lmcache server)."
++                )
++            metadata = EngineDrivenContextMetadata(
++                layout_desc=tpu_helper.layout_desc(0),
++                block_size=int(g0.tokens_per_block),
++                use_mla=False,
++            )
++            self._engine_driven_context = create_engine_driven_context(
++                metadata,
++                req_client,
++                mq_timeout,
++                shm_name=shm_name,
++                pool_size=pool_size,
++            )
++            self._tpu_transfer_helper = tpu_helper
++            logger.info(
++                "Worker TPU SHM transfer context registered "
++                "(instance_id=%d, device=%s, object_groups=%d, shm=%s, pool=%d)",
++                instance_id,
++                tpu_helper.device,
++                len(tpu_helper.groups),
++                shm_name,
++                pool_size,
++            )
++            return
++
+         has_cuda = any(get_device(v).type == "cuda" for v in kv_caches.values())
+         if has_cuda and engine_group_infos:
+             from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
+@@ -921,6 +1001,37 @@ class EngineDrivenTransferContext(TransferContext):
+                 "Call register() before submit_store()."
+             )
+ 
++        if self._tpu_transfer_helper is not None:
++            tpu_helper = self._tpu_transfer_helper
++            with self._zmq_lock:
++                prep = self._engine_driven_context.prepare_store_multigroup(
++                    key, instance_id
++                )
++            if prep is None:
++                future_err: MessagingFuture[bool] = MessagingFuture()
++                future_err.set_result(False)
++                return future_err
++            group_objs, num_chunks, has_any = prep
++            if not has_any or num_chunks == 0:
++                future_noop: MessagingFuture[bool] = MessagingFuture()
++                future_noop.set_result(True)
++                return future_noop
++
++            ok = True
++            try:
++                with self._local_transfer_lock:
++                    tpu_helper.store_multigroup(group_objs, block_ids, num_chunks)
++            except Exception:
++                logger.exception("TPU engine-driven multi-group STORE transfer failed")
++                ok = False
++            with self._zmq_lock:
++                commit_ok = self._engine_driven_context.commit_store(
++                    key, instance_id, [], abort=(not ok)
++                )
++            future_tpu: MessagingFuture[bool] = MessagingFuture()
++            future_tpu.set_result(bool(ok and commit_ok))
++            return future_tpu
++
+         if self._local_cache_context is not None:
+             import lmcache.lmcache_native as lmcache_native
+             from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
+@@ -1047,6 +1158,32 @@ class EngineDrivenTransferContext(TransferContext):
+                 "Call register() before submit_retrieve()."
+             )
+ 
++        if self._tpu_transfer_helper is not None:
++            tpu_helper = self._tpu_transfer_helper
++            with self._zmq_lock:
++                prep = self._engine_driven_context.prepare_retrieve_multigroup(
++                    key, instance_id
++                )
++            ok = prep is not None
++            if prep is not None:
++                group_objs, num_chunks = prep
++                try:
++                    with self._local_transfer_lock:
++                        tpu_helper.retrieve_multigroup(
++                            group_objs,
++                            block_ids,
++                            num_chunks,
++                            skip_first_n_tokens=skip_first_n_tokens,
++                        )
++                except Exception:
++                    logger.exception("TPU engine-driven multi-group RETRIEVE transfer failed")
++                    ok = False
++            with self._zmq_lock:
++                self._engine_driven_context.commit_retrieve(key, instance_id)
++            future_ret_tpu: MessagingFuture[bool] = MessagingFuture()
++            future_ret_tpu.set_result(ok)
++            return future_ret_tpu
++
+         if self._local_cache_context is not None:
+             import lmcache.lmcache_native as lmcache_native
+             from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
+@@ -1134,6 +1271,11 @@ class EngineDrivenTransferContext(TransferContext):
+         return future
+ 
+     def close(self) -> None:
++        if self._tpu_transfer_helper is not None:
++            try:
++                self._tpu_transfer_helper.close()
++            finally:
++                self._tpu_transfer_helper = None
+         if self._local_cache_context is not None:
+             try:
+                 self._local_cache_context.close()

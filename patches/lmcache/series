@@ -1,0 +1,16 @@
+0001-native-fs-key-and-size-batching.patch
+0002-rank-aware-uneven-pp-layout.patch
+0003-event-capability-cache.patch
+0004-vllm-unified-kv-compatibility.patch
+0005-registration-heartbeat-lifecycle.patch
+0006-adopt-existing-native-fs.patch
+0007-mtp-mamba-relocation.patch
+0008-shared-server-mp-worker-rank.patch
+0009-bounded-pd-object-groups.patch
+0010-cached-request-resumed-req-ids-compat.patch
+0011-exact-chunk-multiple-swa-fix.patch
+0012-failed-recving-transfer-results.patch
+0013-host-shm-kv-group.patch
+0014-engine-driven-multigroup-shm.patch
+0015-aborted-retrieve-finished-sending-race.patch
+0016-tpu-engine-driven-multigroup-shm.patch

@@ -40,6 +40,15 @@ GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.85}"
 KV_CACHE_MEMORY_BYTES="${KV_CACHE_MEMORY_BYTES:-13314398618}"
 STRUCTURED_OUTPUTS_CONFIG="${STRUCTURED_OUTPUTS_CONFIG:-{\"backend\":\"auto\",\"disable_any_whitespace\":false}}"
 LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY:-0}"
+SSE_KEEP_ALIVE_INTERVAL="${VLLM_SSE_KEEP_ALIVE_INTERVAL:-15}"
+LONG_PREFILL_TOKEN_THRESHOLD="${VLLM_LONG_PREFILL_TOKEN_THRESHOLD:-2048}"
+LONG_PREFILL_ADAPTIVE="${VLLM_LONG_PREFILL_TOKEN_THRESHOLD_ADAPTIVE:-1}"
+PER_REQUEST_SPEC_METRICS="${VLLM_PER_REQUEST_SPEC_DECODE_METRICS:-detailed}"
+ENABLE_LMCACHE="${ENABLE_LMCACHE:-0}"
+LMCACHE_HOST="${LMCACHE_HOST:-127.0.0.1}"
+LMCACHE_PORT="${LMCACHE_PORT:-5556}"
+LMCACHE_CHUNK_SIZE="${LMCACHE_CHUNK_SIZE:-1024}"
+LMCACHE_LOAD_FAILURE_POLICY="${LMCACHE_LOAD_FAILURE_POLICY:-recompute}"
 
 # NHD achieves exact 2.0x INT8 KV compression for num_kv_heads=2, head_dim=128
 # (kv_packing=4 -> ceil(4/4)=1 vs bf16 kv_packing=2 -> ceil(4/2)=2) and works
@@ -109,6 +118,7 @@ ARGS=(
   --served-model-name "meta-models/Muse-Glimmer-1.5-30B-INT4"
   --host "${HOST}"
   --port "${PORT}"
+  --sse-keep-alive-interval "${SSE_KEEP_ALIVE_INTERVAL}"
   --api-key "${API_KEY}"
   --dtype bfloat16
   --tensor-parallel-size 1
@@ -119,13 +129,28 @@ ARGS=(
   --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION}"
   --compilation-config "{\"compile_sizes\":[${COMPILE_SIZES_CSV}]}"
   --enable-prefix-caching
+  --enable-prompt-tokens-details
   --enable-auto-tool-choice
   --tool-call-parser muse_glimmer
   --reasoning-parser muse_glimmer
 )
 
+if (( LONG_PREFILL_TOKEN_THRESHOLD > 0 )); then
+  ARGS+=(--long-prefill-token-threshold "${LONG_PREFILL_TOKEN_THRESHOLD}")
+  if [[ "${LONG_PREFILL_ADAPTIVE}" == "1" ]]; then
+    ARGS+=(--long-prefill-token-threshold-adaptive)
+  fi
+fi
+
 if [[ -n "${KV_CACHE_MEMORY_BYTES}" ]]; then
   ARGS+=(--kv-cache-memory-bytes "${KV_CACHE_MEMORY_BYTES}")
+fi
+
+if [[ "${ENABLE_LMCACHE}" == "1" ]]; then
+  ARGS+=(
+    --prefix-cache-retention-interval "${LMCACHE_CHUNK_SIZE}"
+    --kv-transfer-config "{\"kv_connector\":\"LMCacheMPConnector\",\"kv_connector_module_path\":\"lmcache.integration.vllm.lmcache_mp_connector\",\"kv_role\":\"kv_both\",\"kv_load_failure_policy\":\"${LMCACHE_LOAD_FAILURE_POLICY}\",\"kv_connector_extra_config\":{\"lmcache.mp.host\":\"${LMCACHE_HOST}\",\"lmcache.mp.port\":${LMCACHE_PORT},\"lmcache.mp.mp_transfer_mode\":\"engine_driven\"}}"
+  )
 fi
 
 if [[ -n "${STRUCTURED_OUTPUTS_CONFIG}" ]]; then
@@ -139,6 +164,9 @@ fi
 if [[ "${ENABLE_DFLASH2}" == "1" ]]; then
   SPEC_JSON="{\"method\":\"dflash\",\"model\":\"${DRAFT_MODEL_PATH}\",\"num_speculative_tokens\":${NUM_SPEC_TOKENS},\"draft_sample_method\":\"greedy\"}"
   ARGS+=(--speculative-config "${SPEC_JSON}")
+  if [[ -n "${PER_REQUEST_SPEC_METRICS}" && "${PER_REQUEST_SPEC_METRICS}" != "none" ]]; then
+    ARGS+=(--per-request-spec-decode-metrics "${PER_REQUEST_SPEC_METRICS}")
+  fi
 fi
 
 if [[ -n "${PROFILER_DIR:-}" ]]; then
