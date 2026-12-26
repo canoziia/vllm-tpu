@@ -2030,20 +2030,31 @@ def _patch_vllm_same_step_prefix_hits() -> None:
 
     @functools.wraps(original_new_step_starts)
     def new_step_starts(self, *args, **kwargs):
-        unwritten_block_ids(self.block_pool).clear()
+        pools = getattr(getattr(self, "coordinator", None), "block_pools", None)
+        if pools:
+            for pool in pools:
+                unwritten_block_ids(pool).clear()
+        else:
+            unwritten_block_ids(self.block_pool).clear()
         return original_new_step_starts(self, *args, **kwargs)
 
     wrappers = [_insert_block_hash, get_cached_block, new_step_starts]
     if original_gpu_cached is not None:
         @functools.wraps(original_gpu_cached)
         def _gpu_cached(self, block_hash):
-            pool_state = self._manager.block_pool.__dict__
-            unwritten = pool_state.pop("_tpu_unwritten_block_ids", None)
+            pools = getattr(
+                getattr(self._manager, "coordinator", None), "block_pools", None
+            ) or [self._manager.block_pool]
+            saved = [
+                (pool, pool.__dict__.pop("_tpu_unwritten_block_ids", None))
+                for pool in pools
+            ]
             try:
                 return original_gpu_cached(self, block_hash)
             finally:
-                if unwritten is not None:
-                    pool_state["_tpu_unwritten_block_ids"] = unwritten
+                for pool, unwritten in saved:
+                    if unwritten is not None:
+                        pool.__dict__["_tpu_unwritten_block_ids"] = unwritten
 
         wrappers.append(_gpu_cached)
         AuxOutputSchedulerConnector._gpu_cached = _gpu_cached
