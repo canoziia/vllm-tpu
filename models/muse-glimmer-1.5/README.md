@@ -39,7 +39,7 @@ Key environment variables supported by [`launch.sh`](launch.sh):
 | `VLLM_TPU_SWA_POOL_BLOCKS` | `600` | Bounded SWA-2048 block pool size (`4.32 GiB` for 44 SWA layers = `35` simultaneous full-window long contexts; remaining `8.08 GiB` inside `12.40 GiB` static KV dedicated to Global INT4 = **`2,453,120 tokens`**) |
 | `VLLM_TPU_FQ4_DRAFTER_W4A8` | `1` | Runs the 5L DFlash2 drafter + fused context-KV projection in W4A8 INT8 MXU (2× higher compute roofline, lossless acceptance) |
 | `VLLM_TPU_SPEC_MAX_CONCURRENCY` | `64` | Auto-disables DFlash2 above `c=64` (zero-regression `c=128` decode at `7,131–7,447 tok/s`) |
-| `VLLM_TPU_SPEC_TOKEN_BUDGET` | `256` | Adaptive token budget scaling draft/verify `block_size` dynamically (`K=15` for `c<=16`, `K=7` for `c<=32`, `K=3` for `c<=64`) so `c=1..64` stay on the W4A8 roofline knee |
+| `VLLM_TPU_SPEC_TOKEN_BUDGET` | `128` | Adaptive token budget scaling both verify and draft `block_size` dynamically (`K=15` for `c<=8`, `K=7` for `c<=16`, `K=3` for `c<=32`, `K=1` for `c<=64`) so `c=1..64` stay below the compute knee at `44–67 step/s` |
 | `NUM_SPEC_TOKENS` | `31` | Enables both linear adaptive DFlash2 and `T=32` Tree-DFlash2 zero-restart on the same live server |
 | `MAX_MODEL_LEN` | `524288` | Full 512K context × 128 concurrency directly in HBM (**`4.68×`** 512K Global capacity via CPU-hoisted SWA block tables + HBM-paged INT4 Global page tables) |
 | `MAX_NUM_SEQS` | `128` | Single unified server for `c=1..64` adaptive W4A8 DFlash2/Tree-DFlash2 and `c=65..128` pure decode |

@@ -3,7 +3,7 @@
 #   - Fractional Q4 W4A8 Pallas TPU kernels
 #   - On-demand CPU vision encoder offload (VLLM_TPU_OFFLOAD_VISION=1, +1.54 GiB HBM)
 #   - Mixed-precision KV cache: 13 Global Asymmetric INT4 (3.45 KiB/tok) + 39 SWA-2048 BF16 (int4_swa_bf16)
-#   - Adaptive W4A8 DFlash2 + runtime Tree-DFlash2 (K=15/7/3 up to c=64 under token budget=256, auto-off above c=64)
+#   - Adaptive W4A8 DFlash2 + runtime Tree-DFlash2 (K=15/7/3/1 up to c=64 under token budget=128, auto-off above c=64)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,8 +24,9 @@ KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-int4_swa_bf16}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-524288}"
 ENABLE_DFLASH2="${ENABLE_DFLASH2:-1}"
 NUM_SPEC_TOKENS="${NUM_SPEC_TOKENS:-31}"
-# Adaptive W4A8 DFlash2 scales K(c) across c=1..64 under VLLM_TPU_SPEC_TOKEN_BUDGET=256
-# (K=15 for c<=16, K=7 for c<=32, K=3 for c<=64) and disables drafting above c=64
+# Adaptive W4A8 DFlash2 scales K(c) across c=1..64 under VLLM_TPU_SPEC_TOKEN_BUDGET=128
+# (K=15 for c<=8, K=7 for c<=16, K=3 for c<=32, K=1 for c<=64) to keep every step
+# below the TPU v6e compute knee (44-67 step/s!), and disables drafting above c=64
 # for zero-regression 128-way decode (2.45M Global INT4 tokens + 600 SWA blocks at 512K!).
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-128}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
@@ -75,7 +76,7 @@ export VLLM_TPU_SWA_POOL_BLOCKS="${VLLM_TPU_SWA_POOL_BLOCKS:-600}"
 export VLLM_TPU_DRAFT_SWA_POOL_BLOCKS="${VLLM_TPU_DRAFT_SWA_POOL_BLOCKS:-208}"
 export VLLM_TPU_FQ4_DRAFTER_W4A8="${VLLM_TPU_FQ4_DRAFTER_W4A8:-1}"
 export VLLM_TPU_SPEC_MAX_CONCURRENCY="${VLLM_TPU_SPEC_MAX_CONCURRENCY:-64}"
-export VLLM_TPU_SPEC_TOKEN_BUDGET="${VLLM_TPU_SPEC_TOKEN_BUDGET:-256}"
+export VLLM_TPU_SPEC_TOKEN_BUDGET="${VLLM_TPU_SPEC_TOKEN_BUDGET:-128}"
 export VLLM_TPU_HYBRID_BATCHED_RPA="${VLLM_TPU_HYBRID_BATCHED_RPA:-1}"
 export VLLM_TPU_BATCHED_RPA_DECODE_MAX_BKV_SZ="${VLLM_TPU_BATCHED_RPA_DECODE_MAX_BKV_SZ:-512}"
 export VLLM_TPU_BATCHED_RPA_VERIFY_PREFILL_TUNING="${VLLM_TPU_BATCHED_RPA_VERIFY_PREFILL_TUNING:-1}"
