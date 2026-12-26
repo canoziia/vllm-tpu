@@ -283,6 +283,12 @@ def get_tpu_min_page_size(vllm_config: VllmConfig) -> int:
     local_max_model_len = cdiv(vllm_config.model_config.max_model_len, dcp_size)
     min_page_size = cdiv(local_max_model_len, max_num_page_per_req)
     min_page_size = 1 << (min_page_size - 1).bit_length()
+    # Hybrid INT4 Global + SWA keeps Global page_indices in HBM (DMA'd on demand)
+    # and slices SWA page_indices to the active trailing window (<=64 pages/req),
+    # so block_size=128 never overflows TPU SMEM even at 512K x 128 seqs.
+    cache_dtype = getattr(vllm_config.cache_config, "cache_dtype", "")
+    if cache_dtype in ("int4", "int4_swa_bf16"):
+        min_page_size = min(min_page_size, 128)
     return min_page_size
 
 
@@ -329,6 +335,39 @@ def _reshape_packed_kv_cache(kv_cache: jax.Array, shape: tuple[int, ...]) -> jax
     packed = kv_cache.transpose(3, 0, 1, 2, 4)
     packed_shape = (shape[3], *shape[:3], shape[4])
     return packed.reshape(packed_shape).transpose(1, 2, 3, 0, 4)
+
+
+def _compact_swa_block_tables(
+    block_tables: jax.Array,
+    seq_lens: jax.Array,
+    *,
+    sliding_window: int | None,
+    page_size: int,
+    max_q_tokens: int,
+) -> tuple[jax.Array, jax.Array]:
+    """Slice oversized SWA block_tables to the active trailing window so
+    `rpa_v3` / `batched_rpa` never exceed TPU SMEM at 512K x 128 seqs."""
+    if sliding_window is None or int(block_tables.size) * 4 <= 512 * 1024:
+        return block_tables, seq_lens
+    import jax.numpy as jnp
+
+    max_reqs = int(seq_lens.shape[0])
+    bt_2d = block_tables.reshape(max_reqs, -1)
+    pages_per_seq = int(bt_2d.shape[1])
+    raw_win = cdiv(int(max_q_tokens) + int(sliding_window), int(page_size)) + 2
+    win_pages = 1 << (raw_win - 1).bit_length()
+    if win_pages >= pages_per_seq:
+        return block_tables, seq_lens
+    seq_i32 = seq_lens.astype(jnp.int32)
+    num_pages = (seq_i32 + (page_size - 1)) // page_size
+    start_page = jnp.maximum(jnp.int32(0), num_pages - jnp.int32(win_pages))
+    col_idx = jnp.minimum(
+        start_page[:, None] + jnp.arange(win_pages, dtype=jnp.int32)[None, :],
+        jnp.int32(pages_per_seq - 1),
+    )
+    bt_compact = jnp.take_along_axis(bt_2d, col_idx, axis=1).reshape(-1)
+    seq_lens_compact = seq_i32 - start_page * jnp.int32(page_size)
+    return bt_compact, seq_lens_compact
 
 
 def _pallas_rpa_kernel_impl(
@@ -406,6 +445,14 @@ def _pallas_rpa_kernel_impl(
         table_scale = pages_per_pool_page // subpage_split
         if table_scale > 1:
             block_tables = block_tables * table_scale
+    if sliding_window is not None and kv_cache.ndim == 5:
+        block_tables, seq_lens = _compact_swa_block_tables(
+            block_tables,
+            seq_lens,
+            sliding_window=sliding_window,
+            page_size=int(kv_cache.shape[1]),
+            max_q_tokens=int(query.shape[0]),
+        )
     metadata = AttentionMetadata(
         # NOTE: vLLM applies RoPE before attention,
         # so input_positions is not consumed here.
@@ -500,10 +547,8 @@ def _pallas_rpa_kernel_default(
         )
 
         m_q = int(query.shape[0])
-        if m_q <= 64:
-            bq, bkv_p = 32, 4
-        elif m_q <= 256:
-            bq, bkv_p = 64, 4
+        if m_q <= 256:
+            bq, bkv_p = 16, 2
         else:
             bq, bkv_p = 128, 8
         out, new_kv = int4_global_ragged_paged_attention(

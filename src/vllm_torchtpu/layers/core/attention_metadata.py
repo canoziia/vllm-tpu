@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 import jax
+import numpy as np
 import torch
 from vllm.distributed import get_pcp_group
 from vllm.utils.math_utils import cdiv
@@ -249,6 +250,9 @@ class AttentionMetadataBuilderContext:
     # the single `_staged_walk_products_compiled` program; None -> per-group
     # fallback.
     staged_mamba_products: dict | None = None
+    # Per-chunk shifted seq_lens for SWA groups whose block_tables were
+    # compacted to the active trailing window in `stage_block_table_uploads`.
+    staged_swa_seq_lens: dict | None = None
 
 
 def _gather_prefill_ckpt_ids(
@@ -294,12 +298,18 @@ def _staged_walk_products(
     mamba_geom: tuple,
     ckpt_window: int,
     prefill_ckpt_offsets: torch.Tensor | None = None,
+    swa_geom: tuple = (),
 ) -> tuple:
-    """Splits the staged flat block-table buffer into per-group tables and
-    derives unified-pool mamba state and checkpoint indices."""
+    """Splits the staged flat block-table buffer into per-group tables,
+    derives shifted seq_lens for window-compacted SWA groups, and derives
+    unified-pool mamba state and checkpoint indices."""
     outs = []
     for off, n, t in table_geom:
         outs.append(staged_dev[off : off + n * t].clone())
+    swa_seq_lens = []
+    for tok_off_start, n in swa_geom:
+        tok_off = staged_dev[tok_off_start : tok_off_start + n]
+        swa_seq_lens.append(torch.clamp(seq_lens - tok_off, min=0))
     states = []
     ckpts = []
     prefill_ckpts = []
@@ -332,7 +342,13 @@ def _staged_walk_products(
                         prefill_ckpt_spec_blocks,
                     )
                 )
-    return tuple(outs) + tuple(states) + tuple(ckpts) + tuple(prefill_ckpts)
+    return (
+        tuple(outs)
+        + tuple(swa_seq_lens)
+        + tuple(states)
+        + tuple(ckpts)
+        + tuple(prefill_ckpts)
+    )
 
 
 @tpu_compile
@@ -343,21 +359,10 @@ def _staged_walk_products_compiled(
     mamba_geom: tuple,
     ckpt_window: int,
     prefill_ckpt_offsets: torch.Tensor | None = None,
+    swa_geom: tuple = (),
 ) -> tuple:
-    """Fused device program for per-group block-table splits and unified-pool
-    mamba state/checkpoint gathers.
-
-    - table_geom: ((offset, num_reqs, num_blocks), ...) in walk order.
-    - mamba_geom: ((table_geom_index, num_blocks, block_size,
-      prefill_ckpt_spec_blocks), ...), where prefill_ckpt_spec_blocks is the
-      group's speculative block count when it declares prefill checkpoints and
-      None otherwise. Both geoms are static per padding bucket.
-    - Returns: tables + states + (ckpts if ckpt_window > 1) + (prefill_ckpts
-      for declaring groups if prefill_ckpt_offsets is given).
-
-    Issued for every staged walk, dummy runs included, so warmup and lockstep
-    ranks dispatch the same program sequence.
-    """
+    """Fused device program for per-group block-table splits, SWA seq_lens
+    shifts, and unified-pool mamba state/checkpoint gathers."""
     return _staged_walk_products(
         staged_dev,
         seq_lens,
@@ -365,6 +370,7 @@ def _staged_walk_products_compiled(
         mamba_geom,
         ckpt_window,
         prefill_ckpt_offsets,
+        swa_geom,
     )
 
 
@@ -513,6 +519,33 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             else None
         )
         self.has_prefill_ckpt_blocks = self.prefill_ckpt_spec_blocks is not None
+        # For sliding-window groups whose full max_model_len block table exceeds
+        # 512 KiB (e.g. 512K x 128 seqs = 2 MiB), compact on CPU once per step
+        # to the trailing active window (<=64 blocks = 32 KiB) so none of the
+        # 39+ SWA layers run per-layer device gathers or overflow TPU SMEM.
+        mgr_cfg = getattr(kv_group, "manager_config", None)
+        mgr_params = getattr(mgr_cfg, "params", None)
+        swa_win = (
+            getattr(kv_cache_spec, "sliding_window", None)
+            or getattr(mgr_cfg, "sliding_window", None)
+            or getattr(mgr_params, "sliding_window", None)
+        )
+        full_blocks = cdiv(
+            vllm_config.model_config.max_model_len, self.target_block_size
+        )
+        if (
+            swa_win is not None
+            and not self.is_mamba_group
+            and runner.max_num_reqs * full_blocks * 4 > 512 * 1024
+        ):
+            max_q = vllm_config.scheduler_config.max_num_batched_tokens
+            raw_win = cdiv(int(max_q) + int(swa_win), self.target_block_size) + 2
+            win_blocks = 1 << (raw_win - 1).bit_length()
+            self.swa_compact_blocks: int | None = (
+                win_blocks if win_blocks < full_blocks else None
+            )
+        else:
+            self.swa_compact_blocks = None
         # Only mamba/GDN layers consume physical state slot ids; attention
         # groups leave AttentionMetadata.mamba_state_indices None.
 
@@ -614,6 +647,7 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
         # `position_ids` is only used for the dummy run in dummy runs, where we
         # want to use fixed position IDs instead of copying from the CPU tensor
         # that gets updated every step.
+        seq_lens_for_group = ctx.seq_lens
         staged = (
             ctx.staged_block_tables.get(self.kv_cache_group_id)
             if ctx.staged_block_tables is not None
@@ -623,32 +657,84 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             # The walk pre-uploaded every group's table in one batched
             # transfer; see `stage_block_table_uploads`.
             block_tables_dev = staged
+            if ctx.staged_swa_seq_lens is not None:
+                seq_lens_for_group = ctx.staged_swa_seq_lens.get(
+                    self.kv_cache_group_id, ctx.seq_lens
+                )
             input_positions = (
                 ctx.position_ids_override
                 if ctx.position_ids_override is not None
                 else runner.position_ids
             )
         elif ctx.position_ids_override is not None:
+            eff_blocks = (
+                self.swa_compact_blocks
+                if (
+                    self.swa_compact_blocks is not None
+                    and self.swa_compact_blocks < target_num_blocks
+                )
+                else target_num_blocks
+            )
             block_tables_dev = stage_h2d_upload(
-                runner, zeros_h2d_source(runner, target_num_reqs * target_num_blocks)
+                runner, zeros_h2d_source(runner, target_num_reqs * eff_blocks)
             )
             input_positions = ctx.position_ids_override
         else:
             # Per-call buffer: a later chunk or draft walk must not overwrite a
             # table whose upload is still in flight (see `stage_h2d_upload`).
-            flat = zeros_h2d_source(runner, target_num_reqs * target_num_blocks)
-            block_tables = flat.view(target_num_reqs, target_num_blocks)
-            # Head-tail PCP layers read block tables inside pcp_metadata.
-            # TODO: Evaluate if we want to derive split/replicated block
-            # tables for pcpmanager from md.blocktable
-            if runner.pcp_manager is None or not runner.pcp_manager.uses_pcp_metadata:
-                source_block_tables = block_table_obj.get_cpu_tensor()
-                block_tables[: ctx.num_reqs, :target_num_blocks] = source_block_tables[
-                    ctx.start_index : ctx.start_index + ctx.num_reqs, :target_num_blocks
-                ]
-            # Flatten on CPU before H2D to avoid device-side
-            # as_strided/reshape materialization on every decode step.
-            block_tables_dev = stage_h2d_upload(runner, flat)
+            use_swa_compact = (
+                self.swa_compact_blocks is not None
+                and self.swa_compact_blocks < target_num_blocks
+                and (
+                    runner.pcp_manager is None
+                    or not runner.pcp_manager.uses_pcp_metadata
+                )
+            )
+            if use_swa_compact:
+                assert self.swa_compact_blocks is not None
+                win_blocks = self.swa_compact_blocks
+                flat = zeros_h2d_source(
+                    runner, target_num_reqs * win_blocks + target_num_reqs
+                )
+                rows = flat[: target_num_reqs * win_blocks].view(
+                    target_num_reqs, win_blocks
+                )
+                tok_off_host = flat[target_num_reqs * win_blocks :]
+                _pack_swa_compact_table(
+                    rows,
+                    tok_off_host,
+                    block_table_obj.get_cpu_tensor(),
+                    runner.seq_lens_np,
+                    ctx.start_index,
+                    ctx.num_reqs,
+                    win_blocks,
+                    self.target_block_size,
+                )
+                dev = stage_h2d_upload(runner, flat)
+                block_tables_dev = dev[: target_num_reqs * win_blocks]
+                seq_lens_for_group = torch.clamp(
+                    ctx.seq_lens - dev[target_num_reqs * win_blocks :], min=0
+                )
+            else:
+                flat = zeros_h2d_source(runner, target_num_reqs * target_num_blocks)
+                block_tables = flat.view(target_num_reqs, target_num_blocks)
+                # Head-tail PCP layers read block tables inside pcp_metadata.
+                # TODO: Evaluate if we want to derive split/replicated block
+                # tables for pcpmanager from md.blocktable
+                if (
+                    runner.pcp_manager is None
+                    or not runner.pcp_manager.uses_pcp_metadata
+                ):
+                    source_block_tables = block_table_obj.get_cpu_tensor()
+                    block_tables[: ctx.num_reqs, :target_num_blocks] = (
+                        source_block_tables[
+                            ctx.start_index : ctx.start_index + ctx.num_reqs,
+                            :target_num_blocks,
+                        ]
+                    )
+                # Flatten on CPU before H2D to avoid device-side
+                # as_strided/reshape materialization on every decode step.
+                block_tables_dev = stage_h2d_upload(runner, flat)
             input_positions = runner.position_ids
 
         mamba_ckpt_indices = None
@@ -750,7 +836,7 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
         metadata = AttentionMetadata(
             input_positions=input_positions,
             block_tables=block_tables_dev,
-            seq_lens=ctx.seq_lens,
+            seq_lens=seq_lens_for_group,
             query_start_loc=ctx.query_start_loc,
             request_distribution=ctx.request_distribution,
             mamba_state_indices=mamba_state_indices,
@@ -764,6 +850,38 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
         )
         metadata.host_schedule = ctx.host_schedule
         return metadata
+
+
+def _pack_swa_compact_table(
+    rows: torch.Tensor,
+    tok_off_out: torch.Tensor,
+    source: torch.Tensor,
+    seq_lens_np: np.ndarray,
+    start_index: int,
+    num_reqs: int,
+    win_blocks: int,
+    block_size: int,
+) -> None:
+    """Pack only the active trailing `win_blocks` per SWA request on CPU."""
+    if num_reqs <= 0:
+        return
+    seq_slice = seq_lens_np[start_index : start_index + num_reqs]
+    num_pages = (seq_slice + (block_size - 1)) // block_size
+    max_start = max(0, int(source.shape[1]) - win_blocks)
+    start_page = np.minimum(np.maximum(0, num_pages + 1 - win_blocks), max_start)
+    if int(start_page.max()) == 0:
+        rows[:num_reqs] = source[start_index : start_index + num_reqs, :win_blocks]
+    else:
+        src_np = source.numpy()
+        row_idx = (np.arange(num_reqs, dtype=np.int64) + start_index)[:, None]
+        col_idx = np.minimum(
+            start_page[:, None] + np.arange(win_blocks, dtype=np.int64)[None, :],
+            src_np.shape[1] - 1,
+        )
+        rows[:num_reqs].copy_(torch.from_numpy(src_np[row_idx, col_idx]))
+        tok_off_out[:num_reqs].copy_(
+            torch.from_numpy((start_page * block_size).astype(np.int32))
+        )
 
 
 def stage_block_table_uploads(
@@ -787,9 +905,12 @@ def stage_block_table_uploads(
         return
 
     # Walk in the same order the builds will, deduping shared group ids.
-    entries: list[tuple[int, Any, int]] = []
+    entries: list[tuple[int, Any, int, bool]] = []
     entry_builders: list[Any] = []
     seen: set[int] = set()
+    pcp_uses_meta = (
+        runner.pcp_manager is not None and runner.pcp_manager.uses_pcp_metadata
+    )
     for group_list in runner.attn_groups:
         for group in group_list:
             builder = group.metadata_builders[0]
@@ -798,43 +919,73 @@ def stage_block_table_uploads(
                 continue
             seen.add(gid)
             block_table_obj, target_num_blocks = builder._block_table_geometry(ctx)
-            entries.append((gid, block_table_obj, target_num_blocks))
+            use_swa_compact = (
+                not pcp_uses_meta
+                and builder.swa_compact_blocks is not None
+                and builder.swa_compact_blocks < target_num_blocks
+            )
+            eff_blocks = (
+                int(builder.swa_compact_blocks)
+                if use_swa_compact
+                else target_num_blocks
+            )
+            entries.append((gid, block_table_obj, eff_blocks, use_swa_compact))
             entry_builders.append(builder)
     if not entries:
         return
 
-    total = sum(num_reqs_padded * tnb for _, _, tnb in entries)
+    n_swa_compact = sum(1 for _, _, _, is_c in entries if is_c)
+    total = sum(num_reqs_padded * tnb for _, _, tnb, _ in entries) + (
+        n_swa_compact * num_reqs_padded
+    )
     # Per-walk buffer: TorchTPU reads the CPU source until the async H2D
     # drains, so a later chunk or draft walk must not refill a shared scratch
     # (see `stage_h2d_upload`).
     flat = zeros_h2d_source(runner, total)
 
+    table_geom: list[tuple[int, int, int]] = []
+    swa_geom: list[tuple[int, int]] = []
+    swa_gids: list[int] = []
+    offset = 0
+    for gid, _, eff_blocks, _ in entries:
+        table_geom.append((offset, num_reqs_padded, eff_blocks))
+        offset += num_reqs_padded * eff_blocks
+    swa_tok_off_by_gid: dict[int, int] = {}
+    for gid, _, _, is_c in entries:
+        if is_c:
+            swa_geom.append((offset, num_reqs_padded))
+            swa_gids.append(gid)
+            swa_tok_off_by_gid[gid] = offset
+            offset += num_reqs_padded
+
     # Head-tail PCP layers read block tables inside pcp_metadata.
-    if ctx.position_ids_override is None and (
-        runner.pcp_manager is None or not runner.pcp_manager.uses_pcp_metadata
-    ):
-        offset = 0
-        for _, block_table_obj, target_num_blocks in entries:
-            rows = flat[offset : offset + num_reqs_padded * target_num_blocks].view(
-                num_reqs_padded, target_num_blocks
+    if ctx.position_ids_override is None and not pcp_uses_meta:
+        for i, (gid, block_table_obj, eff_blocks, is_c) in enumerate(entries):
+            t_off = table_geom[i][0]
+            rows = flat[t_off : t_off + num_reqs_padded * eff_blocks].view(
+                num_reqs_padded, eff_blocks
             )
             source = block_table_obj.get_cpu_tensor()
-            rows[: ctx.num_reqs] = source[
-                ctx.start_index : ctx.start_index + ctx.num_reqs, :target_num_blocks
-            ]
-            offset += num_reqs_padded * target_num_blocks
+            if is_c:
+                tok_off_start = swa_tok_off_by_gid[gid]
+                tok_off_host = flat[tok_off_start : tok_off_start + num_reqs_padded]
+                _pack_swa_compact_table(
+                    rows,
+                    tok_off_host,
+                    source,
+                    runner.seq_lens_np,
+                    ctx.start_index,
+                    ctx.num_reqs,
+                    eff_blocks,
+                    entry_builders[i].target_block_size,
+                )
+            else:
+                rows[: ctx.num_reqs] = source[
+                    ctx.start_index : ctx.start_index + ctx.num_reqs, :eff_blocks
+                ]
     # Dummy runs keep the zeroed buffer: same staged layout, null blocks.
 
     staged_dev = stage_h2d_upload(runner, flat)
-
-    # One compiled program splits the staged tensor into per-group tables
-    # and derives every unified-pool mamba group's state/checkpoint indices
-    # (replaces one micro-program per group per step).
-    table_geom: list[tuple[int, int, int]] = []
-    offset = 0
-    for _, _, target_num_blocks in entries:
-        table_geom.append((offset, num_reqs_padded, target_num_blocks))
-        offset += num_reqs_padded * target_num_blocks
 
     # Mirror of build()'s branch order: the compact path
     # (ctx.mamba_state_indices) wins, otherwise the unified layout derives
@@ -855,12 +1006,12 @@ def stage_block_table_uploads(
                 )
                 mamba_entry_indices.append(i)
 
-    if len(entries) == 1 and not mamba_geom:
-        # Exactly one group with no mamba derivation: the flat upload is
-        # already the complete table view; avoid launching an unnecessary
-        # device clone program.
-        gid, _, target_num_blocks = entries[0]
-        length = num_reqs_padded * target_num_blocks
+    if len(entries) == 1 and not mamba_geom and not swa_geom:
+        # Exactly one group with no mamba or SWA shift derivation: the flat
+        # upload is already the complete table view; avoid launching an
+        # unnecessary device clone program.
+        gid, _, eff_blocks, _ = entries[0]
+        length = num_reqs_padded * eff_blocks
         ctx.staged_block_tables = {gid: staged_dev[:length]}
         return
 
@@ -876,16 +1027,23 @@ def stage_block_table_uploads(
         tuple(mamba_geom),
         ctx.mamba_ckpt_window,
         ctx.mamba_prefill_ckpt_offsets,
+        tuple(swa_geom),
     )
 
     n_tables = len(entries)
+    n_swa = len(swa_geom)
     n_mamba = len(mamba_geom)
     ctx.staged_block_tables = {
-        gid: products[i] for i, (gid, _, _) in enumerate(entries)
+        gid: products[i] for i, (gid, _, _, _) in enumerate(entries)
     }
+    if n_swa:
+        ctx.staged_swa_seq_lens = {
+            gid: products[n_tables + j] for j, gid in enumerate(swa_gids)
+        }
     if n_mamba:
-        states = products[n_tables : n_tables + n_mamba]
-        rest = products[n_tables + n_mamba :]
+        mamba_base = n_tables + n_swa
+        states = products[mamba_base : mamba_base + n_mamba]
+        rest = products[mamba_base + n_mamba :]
         if ctx.mamba_ckpt_window > 1:
             ckpts = rest[:n_mamba]
             rest = rest[n_mamba:]

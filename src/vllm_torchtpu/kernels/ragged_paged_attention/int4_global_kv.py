@@ -137,6 +137,8 @@ def _make_int4_global_rpa_kernel(
     skip_kv_update: bool,
     bq_prefill: int = 32,
     bkv_pages: int = 1,
+    use_hbm_page_indices: bool = False,
+    pages_per_seq_static: int = 0,
 ):
     num_kv_heads = 2
     g = num_q_heads // num_kv_heads  # 16 for Muse Glimmer 1.5
@@ -147,18 +149,19 @@ def _make_int4_global_rpa_kernel(
     sm_scale_log2e_py = float(sm_scale) * log2e_py
     soft_cap_py = float(soft_cap) if soft_cap is not None else None
 
-    def _kernel(
+    def _kernel_impl(
         # Scalar prefetched in SMEM
         kv_lens_ref,            # [max_reqs] int32
-        page_indices_ref,       # [max_reqs * pages_per_seq] int32
+        page_indices_ref,       # [max_reqs * pages_per_seq] int32 (SMEM) or [max_reqs] last_phys_pages (HBM mode)
         cu_q_lens_ref,          # [max_reqs + 1] int32
         distribution_ref,       # [3] int32
         tree_bits_ref,          # [max_reqs * tree_size] int32 (or dummy [1])
         tree_depths_ref,        # [max_reqs * tree_size] int32 (or dummy [1])
         # HBM refs
-        q_hbm_ref,              # [M_q_pad, 2, 16, 128] bf16 (reshaped as [M_q_pad * 2, 16, 128] -> [M_q_pad, 32, 128])
+        q_hbm_ref,              # [M_q_pad, 2, 16, 128] bf16
         new_packed_hbm_ref,     # [M_pad, 128] int16
         new_meta_hbm_ref,       # [8, M_pad] int16
+        page_indices_hbm_ref,   # [max_reqs_pad * pages_per_seq] int32 (HBM) or None
         kv_cache_hbm_ref,       # [num_pages, 136, 128] int16 (aliased)
         # Outputs (HBM)
         o_hbm_ref,              # [M_q_pad, 32, 128] bf16
@@ -173,10 +176,15 @@ def _make_int4_global_rpa_kernel(
         acc_dec_ref,            # [8, 32, 128] f32 (batched decode accumulator)
         m_dec_ref,              # [8, 32, 128] f32 (batched decode running max)
         l_dec_ref,              # [8, 32, 128] f32 (batched decode running sum)
+        page_grp_smem,          # [2, 8 * pages_per_seq] int32 (SMEM scratch) or None
         # Semaphores
-        dma_sems,               # [6] DMA semaphores
+        dma_sems,               # [6] or [7] DMA semaphores
     ):
-        pages_per_seq = page_indices_ref.shape[0] // kv_lens_ref.shape[0]
+        pages_per_seq = (
+            pages_per_seq_static
+            if use_hbm_page_indices
+            else (page_indices_ref.shape[0] // kv_lens_ref.shape[0])
+        )
         num_src_chunks = new_packed_hbm_ref.shape[0] // PAGE_SIZE
         decode_end = distribution_ref[0]
         total_reqs = distribution_ref[2]
@@ -189,6 +197,68 @@ def _make_int4_global_rpa_kernel(
         sm_scale_f32 = jnp.float32(sm_scale_py)
         sm_scale_log2e_f32 = jnp.float32(sm_scale_log2e_py)
         log2e_f32 = jnp.float32(log2e_py)
+
+        def _load_req_pages(req_idx, kv_len):
+            if use_hbm_page_indices:
+                if pages_per_seq > 128:
+                    def _load_short():
+                        cp = pltpu.make_async_copy(
+                            page_indices_hbm_ref.at[
+                                pl.ds(pl.multiple_of(req_idx * pages_per_seq, 128), 128)
+                            ],
+                            page_grp_smem.at[0, 0:128],
+                            dma_sems.at[6],
+                        )
+                        cp.start()
+                        cp.wait()
+
+                    def _load_full():
+                        cp = pltpu.make_async_copy(
+                            page_indices_hbm_ref.at[
+                                pl.ds(
+                                    pl.multiple_of(req_idx * pages_per_seq, 128),
+                                    pages_per_seq,
+                                )
+                            ],
+                            page_grp_smem.at[0, 0:pages_per_seq],
+                            dma_sems.at[6],
+                        )
+                        cp.start()
+                        cp.wait()
+
+                    lax.cond(kv_len <= 128 * PAGE_SIZE, _load_short, _load_full)
+                else:
+                    cp = pltpu.make_async_copy(
+                        page_indices_hbm_ref.at[
+                            pl.ds(
+                                pl.multiple_of(req_idx * pages_per_seq, 128),
+                                pages_per_seq,
+                            )
+                        ],
+                        page_grp_smem.at[0, 0:pages_per_seq],
+                        dma_sems.at[6],
+                    )
+                    cp.start()
+                    cp.wait()
+
+        def _load_grp_pages(g_idx):
+            if use_hbm_page_indices:
+                grp_stride = 8 * pages_per_seq
+                slot = g_idx & 1
+                cp = pltpu.make_async_copy(
+                    page_indices_hbm_ref.at[
+                        pl.ds(pl.multiple_of(g_idx * grp_stride, 128), grp_stride)
+                    ],
+                    page_grp_smem.at[slot],
+                    dma_sems.at[6],
+                )
+                cp.start()
+                cp.wait()
+
+        def _get_req_phys(req_idx, p):
+            if use_hbm_page_indices:
+                return page_grp_smem[0, p]
+            return page_indices_ref[req_idx * pages_per_seq + p]
 
         # Indices for VREG masks
         row_iota = lax.broadcasted_iota(jnp.int32, (PAGE_SIZE, HEAD_DIM), 0)
@@ -209,7 +279,7 @@ def _make_int4_global_rpa_kernel(
                 dst_hi = jnp.minimum(kv_len - page_tok_start, PAGE_SIZE)
                 n_tok = dst_hi - dst_lo
                 src_lo = q_start + (page_tok_start + dst_lo - prefix_len)
-                phys_page = page_indices_ref[req_idx * pages_per_seq + p]
+                phys_page = _get_req_phys(req_idx, p)
 
                 chunk0 = src_lo // PAGE_SIZE
                 src_off = src_lo - chunk0 * PAGE_SIZE
@@ -571,7 +641,7 @@ def _make_int4_global_rpa_kernel(
                 p_base = blk_i * n_pg
                 for pi in range(n_pg):
                     p = jnp.minimum(p_base + pi, max_pages_tile - 1)
-                    phys = page_indices_ref[req_idx * pages_per_seq + p]
+                    phys = _get_req_phys(req_idx, p)
                     pltpu.make_async_copy(
                         updated_kv_hbm_ref.at[phys, :, :],
                         page_x2_ref.at[sem_i, pl.ds(pi * PAGE_ROWS, PAGE_ROWS), :],
@@ -582,7 +652,7 @@ def _make_int4_global_rpa_kernel(
                 p_base = blk_i * n_pg
                 for pi in range(n_pg):
                     p = jnp.minimum(p_base + pi, max_pages_tile - 1)
-                    phys = page_indices_ref[req_idx * pages_per_seq + p]
+                    phys = _get_req_phys(req_idx, p)
                     pltpu.make_async_copy(
                         updated_kv_hbm_ref.at[phys, :, :],
                         page_x2_ref.at[sem_i, pl.ds(pi * PAGE_ROWS, PAGE_ROWS), :],
@@ -762,7 +832,11 @@ def _make_int4_global_rpa_kernel(
                 )
 
                 def _do_single_page_decode():
-                    phys_page = page_indices_ref[req_idx * pages_per_seq + 0]
+                    phys_page = (
+                        page_indices_ref[req_idx]
+                        if use_hbm_page_indices
+                        else page_indices_ref[req_idx * pages_per_seq + 0]
+                    )
                     dst_lo = kv_len - 1
                     chunk0 = q_start // PAGE_SIZE
                     src_off = q_start - chunk0 * PAGE_SIZE
@@ -908,6 +982,7 @@ def _make_int4_global_rpa_kernel(
                     o_copy.wait()
 
                 def _do_general_req():
+                    _load_req_pages(req_idx, kv_len)
                     if not skip_kv_update:
                         _update_req_pages(req_idx, q_start, q_len, kv_len)
 
@@ -994,8 +1069,11 @@ def _make_int4_global_rpa_kernel(
 
                 def _req_upd_addrs(r_idx):
                     kvl = jnp.maximum(kv_lens_ref[r_idx], 1)
-                    p_last = (kvl - 1) // PAGE_SIZE
-                    phys = page_indices_ref[r_idx * pages_per_seq + p_last]
+                    if use_hbm_page_indices:
+                        phys = page_indices_ref[r_idx]
+                    else:
+                        p_last = (kvl - 1) // PAGE_SIZE
+                        phys = page_indices_ref[r_idx * pages_per_seq + p_last]
                     row8 = (((kvl - 1) & (PAGE_SIZE - 1)) // 8) * 8
                     return phys, row8
 
@@ -1156,6 +1234,7 @@ def _make_int4_global_rpa_kernel(
                 def _start_grp_blk(g_idx, blk_i, sem_i):
                     r_base = g_idx * b_dec
                     p_base = blk_i * n_pg_dec
+                    g_slot = g_idx & 1
                     for bi in range(b_dec):
                         r = r_base + bi
                         r_safe = jnp.minimum(r, n_dec - 1)
@@ -1167,8 +1246,12 @@ def _make_int4_global_rpa_kernel(
                             valid_p = (r < n_dec) & (p < n_pages_r)
                             dst_row = (bi * n_pg_dec + pi) * PAGE_ROWS
 
-                            def _do_cp(r_=r_safe, p_=p, dr_=dst_row):
-                                phys = page_indices_ref[r_ * pages_per_seq + p_]
+                            def _do_cp(r_=r_safe, bi_=bi, p_=p, dr_=dst_row):
+                                phys = (
+                                    page_grp_smem[g_slot, bi_ * pages_per_seq + p_]
+                                    if use_hbm_page_indices
+                                    else page_indices_ref[r_ * pages_per_seq + p_]
+                                )
                                 pltpu.make_async_copy(
                                     updated_kv_hbm_ref.at[phys, :, :],
                                     page_x2_ref.at[sem_i, dr_ : dr_ + PAGE_ROWS, :],
@@ -1180,6 +1263,7 @@ def _make_int4_global_rpa_kernel(
                 def _wait_grp_blk(g_idx, blk_i, sem_i):
                     r_base = g_idx * b_dec
                     p_base = blk_i * n_pg_dec
+                    g_slot = g_idx & 1
                     for bi in range(b_dec):
                         r = r_base + bi
                         r_safe = jnp.minimum(r, n_dec - 1)
@@ -1191,8 +1275,12 @@ def _make_int4_global_rpa_kernel(
                             valid_p = (r < n_dec) & (p < n_pages_r)
                             dst_row = (bi * n_pg_dec + pi) * PAGE_ROWS
 
-                            def _do_wt(r_=r_safe, p_=p, dr_=dst_row):
-                                phys = page_indices_ref[r_ * pages_per_seq + p_]
+                            def _do_wt(r_=r_safe, bi_=bi, p_=p, dr_=dst_row):
+                                phys = (
+                                    page_grp_smem[g_slot, bi_ * pages_per_seq + p_]
+                                    if use_hbm_page_indices
+                                    else page_indices_ref[r_ * pages_per_seq + p_]
+                                )
                                 pltpu.make_async_copy(
                                     updated_kv_hbm_ref.at[phys, :, :],
                                     page_x2_ref.at[sem_i, dr_ : dr_ + PAGE_ROWS, :],
@@ -1201,6 +1289,7 @@ def _make_int4_global_rpa_kernel(
 
                             lax.cond(valid_p, _do_wt, lambda: None)
 
+                _load_grp_pages(0)
                 _start_grp_blk(0, 0, 0)
                 q_all_copy.wait()
 
@@ -1232,9 +1321,14 @@ def _make_int4_global_rpa_kernel(
                         # Fast path: entire group fits in 1 block (kv <= 128/256/512)!
                         # Zero VMEM acc round-trips; directly writes o_tile_ref!
                         nxt_sem = cur_sem ^ 1
+
+                        def _pf_next_single():
+                            _load_grp_pages(g_idx + 1)
+                            _start_grp_blk(g_idx + 1, 0, nxt_sem)
+
                         lax.cond(
                             g_idx + 1 < n_grps,
-                            lambda: _start_grp_blk(g_idx + 1, 0, nxt_sem),
+                            _pf_next_single,
                             lambda: None,
                         )
                         _wait_grp_blk(g_idx, 0, cur_sem)
@@ -1295,9 +1389,13 @@ def _make_int4_global_rpa_kernel(
                             has_nxt_grp = (g_idx + 1) < n_grps
 
                             def _pf_next_grp():
+                                def _do_pf_nxt():
+                                    _load_grp_pages(g_idx + 1)
+                                    _start_grp_blk(g_idx + 1, 0, nxt_sem)
+
                                 lax.cond(
                                     has_nxt_grp,
-                                    lambda: _start_grp_blk(g_idx + 1, 0, nxt_sem),
+                                    _do_pf_nxt,
                                     lambda: None,
                                 )
 
@@ -1424,7 +1522,61 @@ def _make_int4_global_rpa_kernel(
         else:
             lax.cond(use_batch_dec, _do_batched_and_rest, _do_all_general)
 
-    return _kernel
+    if use_hbm_page_indices:
+        return _kernel_impl
+
+    def _kernel_smem(
+        kv_lens_ref,
+        page_indices_ref,
+        cu_q_lens_ref,
+        distribution_ref,
+        tree_bits_ref,
+        tree_depths_ref,
+        q_hbm_ref,
+        new_packed_hbm_ref,
+        new_meta_hbm_ref,
+        kv_cache_hbm_ref,
+        o_hbm_ref,
+        updated_kv_hbm_ref,
+        page_x2_ref,
+        upd_page_x2_ref,
+        src_data_ref,
+        src_meta_ref,
+        q_tile_ref,
+        o_tile_ref,
+        acc_dec_ref,
+        m_dec_ref,
+        l_dec_ref,
+        dma_sems,
+    ):
+        return _kernel_impl(
+            kv_lens_ref,
+            page_indices_ref,
+            cu_q_lens_ref,
+            distribution_ref,
+            tree_bits_ref,
+            tree_depths_ref,
+            q_hbm_ref,
+            new_packed_hbm_ref,
+            new_meta_hbm_ref,
+            None,
+            kv_cache_hbm_ref,
+            o_hbm_ref,
+            updated_kv_hbm_ref,
+            page_x2_ref,
+            upd_page_x2_ref,
+            src_data_ref,
+            src_meta_ref,
+            q_tile_ref,
+            o_tile_ref,
+            acc_dec_ref,
+            m_dec_ref,
+            l_dec_ref,
+            None,
+            dma_sems,
+        )
+
+    return _kernel_smem
 
 
 def int4_global_ragged_paged_attention(
@@ -1477,6 +1629,37 @@ def int4_global_ragged_paged_attention(
         else jnp.zeros((1,), dtype=jnp.int32)
     )
 
+    # Keep page_indices in HBM when [max_reqs * pages_per_seq] int32 exceeds
+    # 512 KiB (e.g. 512K context with max_num_seqs=128 -> 2 MiB) so TPU v6e's
+    # 1 MiB SMEM never overflows. Active rows are DMA'd on demand into a small
+    # double-buffered [2, 8 * pages_per_seq] SMEM scratch.
+    max_reqs = int(kv_lens.shape[0])
+    use_hbm_page_indices = int(page_indices.size) * 4 > 512 * 1024
+    pages_per_seq_pad = 0
+    if use_hbm_page_indices:
+        bt_2d = page_indices.reshape(max_reqs, -1).astype(jnp.int32)
+        raw_pps = int(bt_2d.shape[1])
+        pages_per_seq_pad = ((raw_pps + 127) // 128) * 128
+        max_reqs_pad = ((max_reqs + 7) // 8) * 8
+        if max_reqs_pad > max_reqs or pages_per_seq_pad > raw_pps:
+            bt_2d_pad = jnp.pad(
+                bt_2d,
+                ((0, max_reqs_pad - max_reqs), (0, pages_per_seq_pad - raw_pps)),
+                constant_values=0,
+            )
+        else:
+            bt_2d_pad = bt_2d
+        page_indices_hbm = bt_2d_pad.reshape(-1)
+        last_p = jnp.clip(
+            (jnp.maximum(kv_lens.astype(jnp.int32), 1) - 1) // PAGE_SIZE,
+            0,
+            raw_pps - 1,
+        )
+        smem_page_arg = bt_2d[jnp.arange(max_reqs, dtype=jnp.int32), last_p]
+    else:
+        page_indices_hbm = None
+        smem_page_arg = page_indices.reshape(-1).astype(jnp.int32)
+
     kernel = _make_int4_global_rpa_kernel(
         num_q_heads=num_q_heads,
         sm_scale=sm_scale,
@@ -1485,6 +1668,8 @@ def int4_global_ragged_paged_attention(
         skip_kv_update=skip_kv_update,
         bq_prefill=bq_prefill,
         bkv_pages=bkv_pages,
+        use_hbm_page_indices=use_hbm_page_indices,
+        pages_per_seq_static=pages_per_seq_pad,
     )
 
     out_shape = (
@@ -1496,7 +1681,7 @@ def int4_global_ragged_paged_attention(
     page_buf_pages = (
         max(bkv_pages, 8 * min(bkv_pages, 4)) if not has_tree else bkv_pages
     )
-    scratch_shapes = (
+    base_scratch = (
         pltpu.VMEM((2, page_buf_pages * PAGE_ROWS, HEAD_DIM), jnp.int16),
         pltpu.VMEM((2, PAGE_ROWS, HEAD_DIM), jnp.int16),
         pltpu.VMEM((2, PAGE_SIZE, HEAD_DIM), jnp.int16),
@@ -1506,8 +1691,54 @@ def int4_global_ragged_paged_attention(
         pltpu.VMEM((8, num_q_heads, head_dim), jnp.float32),
         pltpu.VMEM((8, num_q_heads, head_dim), jnp.float32),
         pltpu.VMEM((8, num_q_heads, head_dim), jnp.float32),
-        pltpu.SemaphoreType.DMA((6,)),
     )
+    if use_hbm_page_indices:
+        scratch_shapes = base_scratch + (
+            pltpu.SMEM((2, 8 * pages_per_seq_pad), jnp.int32),
+            pltpu.SemaphoreType.DMA((7,)),
+        )
+        in_specs = [
+            pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+            pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+            pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+            pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+            pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+        ]
+        aliases = {10: 1}
+        call_args = (
+            kv_lens.astype(jnp.int32),
+            smem_page_arg,
+            cu_q_lens.astype(jnp.int32),
+            distribution.astype(jnp.int32),
+            t_bits,
+            t_depths,
+            q_padded,
+            new_packed,
+            new_meta,
+            page_indices_hbm,
+            kv_3d,
+        )
+    else:
+        scratch_shapes = base_scratch + (pltpu.SemaphoreType.DMA((6,)),)
+        in_specs = [
+            pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+            pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+            pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+            pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+        ]
+        aliases = {9: 1}
+        call_args = (
+            kv_lens.astype(jnp.int32),
+            smem_page_arg,
+            cu_q_lens.astype(jnp.int32),
+            distribution.astype(jnp.int32),
+            t_bits,
+            t_depths,
+            q_padded,
+            new_packed,
+            new_meta,
+            kv_3d,
+        )
 
     vmem_bytes = (
         64 * 1024 * 1024
@@ -1518,12 +1749,7 @@ def int4_global_ragged_paged_attention(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=6,
-            in_specs=[
-                pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
-                pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
-                pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
-                pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
-            ],
+            in_specs=in_specs,
             out_specs=[
                 pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
                 pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
@@ -1532,21 +1758,10 @@ def int4_global_ragged_paged_attention(
             grid=(),
         ),
         out_shape=out_shape,
-        input_output_aliases={9: 1},
+        input_output_aliases=aliases,
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=vmem_bytes,
         ),
-    )(
-        kv_lens.astype(jnp.int32),
-        page_indices.reshape(-1).astype(jnp.int32),
-        cu_q_lens.astype(jnp.int32),
-        distribution.astype(jnp.int32),
-        t_bits,
-        t_depths,
-        q_padded,
-        new_packed,
-        new_meta,
-        kv_3d,
-    )
+    )(*call_args)
 
     return out_padded[:m], updated_kv_3d.reshape(num_pages, PAGE_ROWS, 1, 1, HEAD_DIM)

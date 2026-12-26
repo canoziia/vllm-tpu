@@ -260,12 +260,16 @@ class SpeculativeDecodingManager:
                 return result
             assert isinstance(result, list)
             draft_token_ids = cast("list[list[int]]", result)
-            if self.runner.speculative_config.uses_dynamic_speculative_decoding():
-                # The drafter always proposes num_speculative_tokens. Under
+            if scheduler_output is not None and (
+                self.runner.speculative_config.uses_dynamic_speculative_decoding()
+                or 0
+                < scheduler_output.num_spec_tokens_to_schedule
+                < self.runner.speculative_config.num_speculative_tokens
+            ):
+                # The drafter may pad proposals to num_speculative_tokens. Under
                 # async scheduling the scheduler's placeholders already cap the
                 # next step's drafts at this step's K; in sync mode it schedules
                 # every draft it gets, so cut them here, as upstream proposers do.
-                assert scheduler_output is not None
                 k = scheduler_output.num_spec_tokens_to_schedule
                 draft_token_ids = [drafts[:k] for drafts in draft_token_ids]
             self._draft_token_ids = draft_token_ids

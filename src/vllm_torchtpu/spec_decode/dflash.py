@@ -116,6 +116,22 @@ def draft_context_kv_writer(draft_model: object) -> Callable[..., Any] | None:
     return None
 
 
+def _adaptive_draft_block_size(
+    num_reqs: int, max_block_size: int, budget: int
+) -> int:
+    """Largest power-of-two block size <= ``max_block_size`` that keeps
+    ``num_reqs * block_size <= budget``, or 0 when even 2 exceeds ``budget``.
+    """
+    if budget <= 0 or num_reqs <= 0:
+        return max_block_size
+    blk = max_block_size
+    while blk >= 2:
+        if num_reqs * blk <= budget:
+            return blk
+        blk //= 2
+    return 0
+
+
 class DFlashProposer:
     """DFlash draft proposer for TPU.
 
@@ -179,7 +195,7 @@ class DFlashProposer:
         self._draft_attn_layer_names: set[str] | None = None
         self.draft_chunks: list[DraftChunkInputs] | None = None
         self._static_attn_tensors_cache: dict[
-            int, tuple[torch.Tensor, torch.Tensor]
+            tuple[int, int], tuple[torch.Tensor, torch.Tensor]
         ] = {}
         # Keyed by (num_tokens, num_reqs, num_blocks); one entry per replay
         # shape, see `_dummy_kv_update_inputs`.
@@ -195,26 +211,38 @@ class DFlashProposer:
         """Tokens per request in a draft forward (see _query_block_size)."""
         return self._query_block_size(self.speculative_config.num_speculative_tokens)
 
+    def _spec_token_budget(self) -> int:
+        return int(os.environ.get("VLLM_TPU_SPEC_TOKEN_BUDGET", "0"))
+
+    def _step_block_size(self, num_reqs: int) -> int:
+        """Active draft block size for a chunk of ``num_reqs`` requests."""
+        blk = _adaptive_draft_block_size(
+            num_reqs, self.block_size, self._spec_token_budget()
+        )
+        return blk if blk >= 2 else 2
+
     def _get_static_attn_tensors(
-        self, padded_num_reqs: int
+        self, padded_num_reqs: int, block_size: int | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Fetch or create persistent static TPU tensors for draft
         attention metadata.
         """
-        if padded_num_reqs not in self._static_attn_tensors_cache:
+        blk = self.block_size if block_size is None else block_size
+        key = (padded_num_reqs, blk)
+        if key not in self._static_attn_tensors_cache:
             qsl = (
                 torch.arange(
                     padded_num_reqs + 1, dtype=torch.int32, device=self.runner.device
                 )
-                * self.block_size
+                * blk
             )
             rd = torch.tensor(
-                self._draft_request_distribution(padded_num_reqs),
+                self._draft_request_distribution(padded_num_reqs, blk),
                 dtype=torch.int32,
                 device=self.runner.device,
             )
-            self._static_attn_tensors_cache[padded_num_reqs] = (qsl, rd)
-        return self._static_attn_tensors_cache[padded_num_reqs]
+            self._static_attn_tensors_cache[key] = (qsl, rd)
+        return self._static_attn_tensors_cache[key]
 
     def _draft_prefill_stage_size(self) -> int:
         """chunk_prefill_size to request for the draft's RPA v3 and hd64
@@ -236,7 +264,9 @@ class DFlashProposer:
         verify_len = static_verify_q_len(self.vllm_config)
         return self.block_size if verify_len is None else verify_len
 
-    def _draft_request_distribution(self, num_reqs: int) -> list[int]:
+    def _draft_request_distribution(
+        self, num_reqs: int, block_size: int | None = None
+    ) -> list[int]:
         """[decode_end, prefill_end, mixed_end] for a draft forward.
 
         Every request holds exactly block_size queries, so it can use a
@@ -244,7 +274,8 @@ class DFlashProposer:
         prefill-sized query tile. Batched RPA's DECODE stage and RPA v3's
         PREFILL stage are both that fixed-length stage.
         """
-        stage_name = self._draft_fixed_length_stage()
+        blk = self.block_size if block_size is None else block_size
+        stage_name = self._draft_fixed_length_stage(blk)
         if stage_name == "decode":
             stage, dist = "DECODE (batched RPA)", [num_reqs, num_reqs, num_reqs]
         elif stage_name == "prefill":
@@ -254,12 +285,14 @@ class DFlashProposer:
         logger.info_once(
             "DFlash draft forward runs its %d-query requests in the %s "
             "attention stage.",
-            self.block_size,
+            blk,
             stage,
         )
         return dist
 
-    def _draft_fixed_length_stage(self) -> Literal["decode", "prefill"] | None:
+    def _draft_fixed_length_stage(
+        self, block_size: int | None = None
+    ) -> Literal["decode", "prefill"] | None:
         """The fixed-length stage ("decode" or "prefill") that every draft
         layer's kernel has for one-block requests, or None to use MIXED.
 
@@ -271,8 +304,9 @@ class DFlashProposer:
         DSpark's block (K) is narrower than batched RPA's K + 1 DECODE tile, so
         it gets no DECODE stage; speculators-format DSpark keeps the K + 1 block.
         """
+        blk = self.block_size if block_size is None else block_size
         stages = {
-            impl.fixed_length_stage(self.block_size)
+            impl.fixed_length_stage(blk)
             for impl in self._draft_attn_impls()
         }
         return stages.pop() if len(stages) == 1 else None
@@ -576,6 +610,13 @@ class DFlashProposer:
             cap = min(cap, spec_max_c)
         return cap
 
+    def _max_draft_tokens(self) -> int:
+        max_tokens = self._max_chunk_reqs() * self.block_size
+        budget = self._spec_token_budget()
+        if budget > 0:
+            max_tokens = min(max_tokens, budget)
+        return max(self.block_size, max_tokens)
+
     def _draft_token_paddings(self) -> list[int]:
         """Draft-forward buckets: the runner's token buckets, doubled past
         the largest until a full chunk of `block_size` blocks fits.
@@ -587,7 +628,7 @@ class DFlashProposer:
         and a step's draft can outgrow the largest target bucket.
         """
         paddings = list(self.runner.num_tokens_paddings)
-        max_draft_tokens = self._max_chunk_reqs() * self.block_size
+        max_draft_tokens = self._max_draft_tokens()
         while paddings[-1] < max_draft_tokens:
             paddings.append(min(paddings[-1] * 2, max_draft_tokens))
         return paddings
@@ -595,14 +636,26 @@ class DFlashProposer:
     def draft_forward_buckets(self) -> list[int]:
         """Buckets a draft forward runs at: a full block up to a full chunk
         (see _max_chunk_reqs)."""
-        max_draft_tokens = self._get_padded_len(
-            self._max_chunk_reqs() * self.block_size
-        )
+        max_draft_tokens = self._get_padded_len(self._max_draft_tokens())
         return [
             b
             for b in self._draft_token_paddings()
             if self.block_size <= b <= max_draft_tokens
         ]
+
+    def _draft_block_bucket_pairs(self) -> list[tuple[int, int]]:
+        """Reachable ``(padded_tokens, block_size)`` pairs for draft forward."""
+        budget = self._spec_token_budget()
+        if budget <= 0:
+            return [(b, self.block_size) for b in self.draft_forward_buckets()]
+        pairs: set[tuple[int, int]] = set()
+        max_c = self._max_chunk_reqs()
+        for c in range(1, max_c + 1):
+            blk = _adaptive_draft_block_size(c, self.block_size, budget)
+            if blk < 2:
+                continue
+            pairs.add((self._get_padded_len(c * blk), blk))
+        return sorted(pairs, key=lambda pair: (pair[0], -pair[1]))
 
     def _get_padded_len(self, target_len: int) -> int:
         paddings = self._draft_token_paddings()
@@ -660,16 +713,18 @@ class DFlashProposer:
         chunk: DraftChunkInputs,
         num_tokens_padded: int,
         seq_lens: torch.Tensor,
+        block_size: int | None = None,
     ) -> dict:
         """
         Construct attention metadata for DFlash draft forward.
         Scales query boundaries and request token distribution to block_size.
         """
+        blk = self.block_size if block_size is None else block_size
         chunk_ctx = chunk.attn_ctx
         # `num_tokens_padded` is a bucket of at least one full block.
-        padded_num_reqs = num_tokens_padded // self.block_size
+        padded_num_reqs = num_tokens_padded // blk
         query_start_loc, request_distribution = self._get_static_attn_tensors(
-            padded_num_reqs
+            padded_num_reqs, blk
         )
         # num_reqs must be the REAL request count: the staging walk copies
         # exactly ctx.num_reqs block-table rows, and rows beyond the live
@@ -691,6 +746,7 @@ class DFlashProposer:
         chunk: DraftChunkInputs,
         next_tokens_device: torch.Tensor | None = None,
         device_seed: torch.Tensor | None = None,
+        block_size: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Prepares input_ids and positions tensors for DFlash draft execution.
 
@@ -704,7 +760,7 @@ class DFlashProposer:
         num_reqs = chunk.num_reqs
         # The live count the compiled builders mask with.
         num_reqs_device = self._chunk_num_reqs_device(chunk)
-        block_size = self.block_size
+        block_size = self.block_size if block_size is None else block_size
         total_draft_tokens = num_reqs * block_size
 
         # Round up to the nearest static padded length to avoid XLA recompilation
@@ -717,7 +773,7 @@ class DFlashProposer:
             # shape on idle ranks.
             # A shortfall would silently truncate draft inputs via negative
             # F.pad; dp_lockstep_num_reqs fails loudly instead.
-            padded_len = self._dp_draft_bucket(num_reqs)
+            padded_len = self._dp_draft_bucket(num_reqs, block_size=block_size)
         else:
             padded_len = self._get_padded_len(total_draft_tokens)
 
@@ -964,29 +1020,26 @@ class DFlashProposer:
         if not chunks:
             raise RuntimeError("DFlash propose called but no draft chunks captured.")
 
-        block_size = self.block_size
-
-        # EP-DP lockstep: a rank whose step produced fewer chunks than the
-        # DP-group max must pad each draft phase to the group's chunk count —
-        # collectives pair across ranks by emission order, and propose emits
-        # ALL KV updates before ALL draft forwards, so the padding must
-        # follow the same phase structure (never interleave per chunk).
         # 1. Hoist all KV cache updates across chunks to the top of propose
         extra_chunks = self._update_context_kv(chunks)
 
         # 2. Process each chunk
         draft_logits_per_chunk = []
         for i, chunk in enumerate(chunks):
+            block_size = self._step_block_size(chunk.num_reqs)
             next_tokens_device = (
                 next_tokens_per_chunk[i] if next_tokens_per_chunk else None
             )
             chunk_seed = device_seed[i] if device_seed is not None else None
             input_ids, positions, seq_lens = self._prepare_dflash_inputs(
-                chunk, next_tokens_device=next_tokens_device, device_seed=chunk_seed
+                chunk,
+                next_tokens_device=next_tokens_device,
+                device_seed=chunk_seed,
+                block_size=block_size,
             )
             padded_len = input_ids.shape[0]
             draft_attn_metadata = self._build_draft_attn_metadata(
-                chunk, padded_len, seq_lens
+                chunk, padded_len, seq_lens, block_size=block_size
             )
             # The padding mask still describes the target's last chunk; a
             # MoE draft layer would skip real draft rows past its valid count.
@@ -998,6 +1051,7 @@ class DFlashProposer:
                 input_ids,
                 positions,
                 chunk,
+                block_size=block_size,
             )
 
             draft_logits_per_chunk.append(draft_tokens_chunk)
@@ -1032,9 +1086,9 @@ class DFlashProposer:
         logger.info("Precompiling DFlash draft model buckets...")
 
         runner = self.runner
-        # Warm every draft-forward bucket, or the first step at one compiles
-        # XLA mid-serving.
-        draft_buckets = set(self.draft_forward_buckets())
+        # Warm every draft-forward (padded_tokens, block_size) pair, or the
+        # first step at one compiles XLA mid-serving.
+        draft_pairs = self._draft_block_bucket_pairs()
         target_buckets = set(runner.num_tokens_paddings)
 
         with runner._precompile_timed("drafter first pass"):
@@ -1073,17 +1127,19 @@ class DFlashProposer:
                                 sync=True,
                             )
 
-                # Context-KV updates allow short chunks;
-                # draft forward needs a full block.
-                if num_tokens not in draft_buckets:
-                    continue
-
+            for num_tokens, blk in draft_pairs:
                 self._dummy_draft_forward(
-                    num_tokens=num_tokens, use_max_model_len=True, sync=True
+                    num_tokens=num_tokens,
+                    use_max_model_len=True,
+                    sync=True,
+                    block_size=blk,
                 )
                 if runner.most_model_len is not None:
                     self._dummy_draft_forward(
-                        num_tokens=num_tokens, use_max_model_len=False, sync=True
+                        num_tokens=num_tokens,
+                        use_max_model_len=False,
+                        sync=True,
+                        block_size=blk,
                     )
 
     def _dummy_sequential_token_positions(
@@ -1194,11 +1250,12 @@ class DFlashProposer:
         num_tokens: int,
         use_max_model_len: bool,
         sync: bool,
+        block_size: int | None = None,
     ) -> None:
         """One draft forward on constant dummies; `sync` as in
         `_dummy_precompute_and_update_kv_cache`."""
         runner = self.runner
-        block_size = self.block_size
+        block_size = self.block_size if block_size is None else block_size
 
         if num_tokens < block_size:
             raise ValueError(
@@ -1258,6 +1315,7 @@ class DFlashProposer:
             positions,
             None,
             warmup=sync,
+            block_size=block_size,
         )
         synchronize_tensors(draft_tokens_chunk, wait=sync)
 
@@ -1274,10 +1332,13 @@ class DFlashProposer:
             timings.append((time.perf_counter() - started) * 1e3)
         return min(timings)
 
-    def _dp_draft_bucket(self, local_num_reqs: int = 0) -> int:
+    def _dp_draft_bucket(
+        self, local_num_reqs: int = 0, block_size: int | None = None
+    ) -> int:
         """Draft-forward token bucket every lockstep rank runs this step."""
         num_reqs = dp_lockstep_num_reqs(self.runner._dp_step_max_reqs, local_num_reqs)
-        return self._get_padded_len(num_reqs * self.block_size)
+        blk = self._step_block_size(num_reqs) if block_size is None else block_size
+        return self._get_padded_len(num_reqs * blk)
 
     @torch.no_grad()
     def _dp_dummy_kv_update(self) -> None:
@@ -1296,8 +1357,13 @@ class DFlashProposer:
     @torch.no_grad()
     def _dp_dummy_forward(self) -> None:
         """One padding draft forward at the step's coordinated draft bucket."""
+        num_reqs = dp_lockstep_num_reqs(self.runner._dp_step_max_reqs, 0)
+        blk = self._step_block_size(num_reqs)
         self._dummy_draft_forward(
-            num_tokens=self._dp_draft_bucket(), use_max_model_len=True, sync=False
+            num_tokens=self._dp_draft_bucket(block_size=blk),
+            use_max_model_len=True,
+            sync=False,
+            block_size=blk,
         )
 
     def _dp_lockstep_sharded(self) -> bool:
@@ -1516,6 +1582,7 @@ class DFlashProposer:
         positions: torch.Tensor,
         chunk: DraftChunkInputs | None,
         warmup: bool = False,
+        block_size: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """One chunk's draft forward and sampling; returns the `[rows, K]`
         draft tokens and `_dflash_forward_and_sample`'s second output (hidden
@@ -1523,10 +1590,9 @@ class DFlashProposer:
         inside `forward_context()`, which an override may enter late or leave
         early to work outside it. `chunk` is None for a padding forward, where
         `warmup` marks the precompile pass."""
+        blk = self.block_size if block_size is None else block_size
         with forward_context():
-            return self._dflash_forward_and_sample(
-                input_ids, positions, self.block_size
-            )
+            return self._dflash_forward_and_sample(input_ids, positions, blk)
 
     @tpu_compile
     def _dflash_forward_and_sample(

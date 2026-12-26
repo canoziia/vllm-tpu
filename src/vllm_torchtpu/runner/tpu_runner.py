@@ -820,6 +820,21 @@ def _group_uses_rpa_smem_page_table(
     ``uses_rpa_smem_page_table = False`` on the backend class. Defaults to
     ``True`` when no attention layers resolve or a backend omits the flag.
     """
+    # INT4 Global KV stages page tables in HBM (DMA'd per active request/group)
+    # and SWA groups compact page tables to the active trailing window (<=64 pages),
+    # so neither group needs the 512 KiB full-sequence SMEM request cap.
+    rep_spec = group_representative_spec(group)
+    mgr_cfg = getattr(group, "manager_config", None)
+    mgr_params = getattr(mgr_cfg, "params", None)
+    if (
+        getattr(rep_spec, "sliding_window", None) is not None
+        or getattr(mgr_cfg, "sliding_window", None) is not None
+        or getattr(mgr_params, "sliding_window", None) is not None
+    ):
+        return False
+    cache_dtype = getattr(vllm_config.cache_config, "cache_dtype", "")
+    if cache_dtype in ("int4", "int4_swa_bf16") and getattr(rep_spec, "dtype", None) == torch.int16:
+        return False
     layer_names = group.layer_names
     if not layer_names or not vllm_config.compilation_config.static_forward_context:
         return True
@@ -8577,6 +8592,12 @@ class TPUModelRunner(GPUModelRunner):
         idx = bisect.bisect_left(self.num_reqs_paddings, num_reqs)
         prev_num_reqs = self.num_reqs_paddings[idx - 1] if idx > 0 else 0
         max_positions = min(num_reqs, self._effective_raw_max_spec_reqs()) * (k + 1)
+        spec_budget = int(os.environ.get("VLLM_TPU_SPEC_TOKEN_BUDGET", "0"))
+        if spec_budget > 0:
+            max_positions = min(
+                max_positions,
+                max(spec_budget, min(num_reqs, self._effective_raw_max_spec_reqs())),
+            )
         return prev_num_reqs < num_tokens and prev_num_tokens < max_positions
 
     def _max_spec_verify_len(self) -> int:
@@ -8588,9 +8609,13 @@ class TPUModelRunner(GPUModelRunner):
         """
         k = self._effective_linear_spec_k()
         raw_max_spec_reqs = self._effective_raw_max_spec_reqs()
+        max_positions = raw_max_spec_reqs * (k + 1)
+        spec_budget = int(os.environ.get("VLLM_TPU_SPEC_TOKEN_BUDGET", "0"))
+        if spec_budget > 0:
+            max_positions = min(max_positions, max(spec_budget, raw_max_spec_reqs))
         return _get_padded_token_len(
             self.num_tokens_paddings,
-            min(raw_max_spec_reqs * (k + 1), self.num_tokens_paddings[-1]),
+            min(max_positions, self.num_tokens_paddings[-1]),
         )
 
     @contextlib.contextmanager
@@ -10987,6 +11012,12 @@ class TPUModelRunner(GPUModelRunner):
         max_num_local_reqs = self.max_num_local_reqs
         if all_opted_out:
             self.num_reqs_max_model_len = min(max_num_local_reqs, self.max_num_tokens)
+            logger.info(
+                "SMEM page-table cap opted out for all %d attention group(s); "
+                "num_reqs_max_model_len=%d",
+                len(all_attention_groups),
+                self.num_reqs_max_model_len,
+            )
         else:
             self.num_reqs_max_model_len = min(
                 PallasAttentionBackend.get_max_num_seqs_for_pages(widest_table(None)),

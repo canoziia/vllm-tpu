@@ -416,6 +416,16 @@ class DFlash2Proposer(DFlashProposer):
             tree.linear_confidences,
         )
 
+    def _set_draft_conv_block_size(self, block_size: int) -> None:
+        inner = getattr(self.draft_model, "model", None)
+        if inner is None:
+            return
+        for layer in getattr(inner, "layers", ()):
+            for attr in ("attention_conv", "mlp_conv"):
+                conv = getattr(layer, attr, None)
+                if conv is not None and getattr(conv, "block_size", None) != block_size:
+                    conv.block_size = block_size
+
     def _draft_forward(
         self,
         forward_context,
@@ -423,14 +433,28 @@ class DFlash2Proposer(DFlashProposer):
         positions: torch.Tensor,
         chunk,
         warmup: bool = False,
+        block_size: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Dispatch to compiled linear DFlash2 or Tree-DFlash2 draft graph."""
+        blk = self.block_size if block_size is None else block_size
         target_k = self.speculative_config.num_speculative_tokens
-        if not warmup and self._step_tree_enabled:
+        budget = self._spec_token_budget()
+        allow_tree = (
+            not warmup
+            and self._step_tree_enabled
+            and blk == self.block_size
+            and (
+                budget <= 0
+                or chunk is None
+                or chunk.num_reqs * self._step_tree_size <= budget
+            )
+        )
+        self._set_draft_conv_block_size(blk)
+        if allow_tree:
             with forward_context():
                 tree_tokens, parent_idx, depth, ancestor_bits, confs = (
                     self._dflash_forward_tree(
-                        input_ids, positions, self.block_size, self._step_tree_size
+                        input_ids, positions, blk, self._step_tree_size
                     )
                 )
             tree = DraftTreeBatch(
@@ -468,7 +492,12 @@ class DFlash2Proposer(DFlashProposer):
 
         self._last_draft_trees = None
         lin_tokens, confs = super()._draft_forward(
-            forward_context, input_ids, positions, chunk, warmup=warmup
+            forward_context,
+            input_ids,
+            positions,
+            chunk,
+            warmup=warmup,
+            block_size=blk,
         )
         if lin_tokens.shape[1] < target_k:
             lin_tokens = torch.nn.functional.pad(
