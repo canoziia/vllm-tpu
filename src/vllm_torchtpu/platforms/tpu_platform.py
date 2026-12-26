@@ -1749,6 +1749,7 @@ class TpuPlatform(Platform):
                 "TPURaidenConnector",
                 "TPUMultiConnector",
                 "TPURaidenOffloadingConnector",
+                "LMCacheMPConnector",
             }
             assert kv_transfer_config.kv_connector in _TPU_SUPPORTED_KV_CONNECTORS, (
                 f"TPU only supports the following KV connectors: "

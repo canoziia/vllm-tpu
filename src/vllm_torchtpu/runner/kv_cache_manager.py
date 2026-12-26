@@ -470,13 +470,18 @@ class KVCacheManager:
             else None
         )
         subpage_packing = self.runner._subpage_kernel_block_size is not None
+        kv_transfer_config = self.runner.vllm_config.kv_transfer_config
+        kv_transfer_ok = (
+            kv_transfer_config is None
+            or kv_transfer_config.kv_connector == "LMCacheMPConnector"
+        )
         decoupled_swa_pools = (
             os.environ.get("VLLM_TPU_DECOUPLED_SWA_POOL", "0") == "1"
             and hma_enabled
             and has_attention
             and not has_mamba
             and not self.runner._unified_kv_layout
-            and self.runner.vllm_config.kv_transfer_config is None
+            and kv_transfer_ok
             and self.runner.parallel_config.pipeline_parallel_size == 1
         )
         attn_block_size = self.runner._subpage_kernel_block_size or block_size
