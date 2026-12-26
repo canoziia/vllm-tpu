@@ -7,7 +7,9 @@ POSIX SHM (L1 host RAM) and fs_native (L2 disk) caching on Google TPU:
   read-only gather graphs + zero-allocation in-place index_copy_ scatter
   (100% lossless native int16 Global + bfloat16 SWA, zero dynamic XLA shapes).
 - Overlaps non-blocking D2H copies on a dedicated torch.tpu.Stream with off-
-  thread commit_store and bounded inflight HBM staging (default 256 MiB),
+  thread prepare_store + commit_store, batched fixed-shape gathers (3 launches
+  per 8K checkpoint instead of 12), decoupled host-RAM D2H staging before SHM
+  copy, and bounded inflight HBM staging (default 512 MiB),
   wired into EngineDrivenTransferContext.flush_inflight_stores() and close().
 - Aligns intermediate chunked-prefill stores to VLLM_TPU_LMCACHE_STORE_INTERVAL
   (default 8192 tokens, matching --prefix-cache-retention-interval) while
@@ -161,14 +163,14 @@ diff --git a/lmcache/integration/vllm/lmcache_mp_metadata.py b/lmcache/integrati
 index 1111111..2222222 100644
 --- a/lmcache/integration/vllm/lmcache_mp_metadata.py
 +++ b/lmcache/integration/vllm/lmcache_mp_metadata.py
-@@ -1,6 +1,7 @@
+@@ -1,5 +1,6 @@
  # SPDX-License-Identifier: Apache-2.0
  # Standard
 +import os
  from dataclasses import dataclass
  from enum import Enum, auto
  from typing import Any, Literal
-@@ -263,6 +264,19 @@ class LMCacheMPRequestMetadata:
+@@ -263,7 +264,19 @@ class LMCacheMPRequestMetadata:
              allocated_tokens,
              computed_tokens,
          )
@@ -209,15 +211,23 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/lmcache/v1/multiprocess/transfer_context/tpu_transfer.py
-@@ -0,0 +1,509 @@
+@@ -0,0 +1,668 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""TPU multi-group engine-driven transfer helper (HBM <-> POSIX SHM).
 +
 +Supports heterogeneous paged KV cache layouts on TPU (for example,
 +INT4 packed Global attention in ``int16`` + lossless BF16 Sliding-Window
 +attention in ``bfloat16``) using pre-warmed ``@torch.compile(backend="tpu")``
-+fixed-shape per-chunk gather kernels, zero-allocation in-place scatter, and
++batched fixed-shape gather kernels, zero-allocation in-place scatter, and
 +non-blocking ``torch.tpu.Stream`` D2H staging overlapped with TPU compute.
++
++Zero-stall prefill pipeline:
++- Main engine thread performs ONLY 3 batched fixed-shape gathers per 8K store
++  (g0: 8-chunk batch, g1/g2: 2-chunk SWA batch) with ZERO synchronous ZMQ RPCs.
++- Background worker thread runs ``prepare_store_multigroup`` over ZMQ while TPU
++  executes Step N / Step N+1, performs 1 contiguous D2H into normal host RAM per
++  group batch, immediately frees TPU HBM + inflight budget, then copies slices
++  into POSIX SHM and commits over ZMQ.
 +"""
 +
 +from __future__ import annotations
@@ -247,11 +257,11 @@ index 0000000..1111111
 +
 +
 +def _parse_max_inflight_bytes() -> int:
-+    raw = os.environ.get("VLLM_TPU_LMCACHE_MAX_INFLIGHT_MB", "256").strip()
++    raw = os.environ.get("VLLM_TPU_LMCACHE_MAX_INFLIGHT_MB", "512").strip()
 +    try:
 +        mb = max(64, int(raw))
 +    except ValueError:
-+        mb = 256
++        mb = 512
 +    return mb * 1024 * 1024
 +
 +
@@ -262,6 +272,15 @@ index 0000000..1111111
 +    except ValueError:
 +        ms = 25.0
 +    return ms / 1000.0
++
++
++def _parse_full_attn_batch_chunks(lmcache_chunk_size: int) -> int:
++    try:
++        interval = int(os.environ.get("VLLM_TPU_LMCACHE_STORE_INTERVAL", "8192"))
++    except ValueError:
++        interval = 8192
++    chunks = max(1, interval // max(1, lmcache_chunk_size))
++    return min(chunks, 16)
 +
 +
 +def _build_gather():
@@ -283,11 +302,13 @@ index 0000000..1111111
 +    blocks_per_chunk: int
 +    sw_size_tokens: int
 +    sw_size_chunks: int
++    batch_chunks: int
 +    chunk_shape: tuple[int, ...]
 +    dtype: torch.dtype
 +    dtype_str: str
 +    chunk_nbytes: int
 +    gather_fn: Callable[..., torch.Tensor]
++    gather_batch_fn: Callable[..., torch.Tensor]
 +
 +
 +@dataclass
@@ -320,6 +341,7 @@ index 0000000..1111111
 +        self.async_store_enabled = _parse_async_store_enabled()
 +        self.max_inflight_bytes = _parse_max_inflight_bytes()
 +        self.d2h_yield_s = _parse_d2h_yield_seconds()
++        full_batch_chunks = _parse_full_attn_batch_chunks(self.lmcache_chunk_size)
 +        self.groups: list[TPUObjectGroupSpec] = []
 +        self.device: torch.device | None = None
 +
@@ -349,10 +371,13 @@ index 0000000..1111111
 +            bpc = lmcache_chunk_size // tpb
 +            sw_tokens = int(info.sw_size_tokens)
 +            sw_chunks = math.ceil(sw_tokens / lmcache_chunk_size) if sw_tokens > 0 else -1
++            batch_chunks = sw_chunks if sw_chunks > 0 else full_batch_chunks
 +            chunk_shape = (len(tensors), bpc, *tail_shape)
 +            dtype_str = str(dtype).split(".")[-1]
 +            elem_size = torch.empty((), dtype=dtype).element_size()
 +            chunk_nbytes = math.prod(chunk_shape) * elem_size
++            g1_fn = _build_gather()
++            gb_fn = _build_gather() if batch_chunks > 1 else g1_fn
 +
 +            self.groups.append(
 +                TPUObjectGroupSpec(
@@ -364,11 +389,13 @@ index 0000000..1111111
 +                    blocks_per_chunk=bpc,
 +                    sw_size_tokens=sw_tokens,
 +                    sw_size_chunks=sw_chunks,
++                    batch_chunks=batch_chunks,
 +                    chunk_shape=chunk_shape,
 +                    dtype=dtype,
 +                    dtype_str=dtype_str,
 +                    chunk_nbytes=chunk_nbytes,
-+                    gather_fn=_build_gather(),
++                    gather_fn=g1_fn,
++                    gather_batch_fn=gb_fn,
 +                )
 +            )
 +
@@ -418,9 +445,9 @@ index 0000000..1111111
 +            [
 +                (
 +                    f"g{g.group_id}(eg={g.engine_group_id}, layers={len(g.layer_tensors)}, "
-+                    f"bpc={g.blocks_per_chunk}, shape={g.chunk_shape}, "
-+                    f"dtype={g.dtype_str}, chunk_mb={g.chunk_nbytes / 1048576:.2f}, "
-+                    f"sw_chunks={g.sw_size_chunks})"
++                    f"bpc={g.blocks_per_chunk}, batch={g.batch_chunks}, "
++                    f"shape={g.chunk_shape}, dtype={g.dtype_str}, "
++                    f"chunk_mb={g.chunk_nbytes / 1048576:.2f}, sw_chunks={g.sw_size_chunks})"
 +                )
 +                for g in self.groups
 +            ],
@@ -428,21 +455,32 @@ index 0000000..1111111
 +
 +    @torch.inference_mode()
 +    def _warmup_kernels(self) -> None:
-+        """Pre-compile read-only gather graphs using null block 0."""
++        """Pre-compile fixed-shape single & batched gather graphs using null block 0."""
 +        assert self.device is not None
 +        if self.device.type != "tpu":
 +            return
 +        t0 = time.perf_counter()
++        n_graphs = 0
 +        for group in self.groups:
-+            idx_chunk = torch.zeros(
++            idx_1 = torch.zeros(
 +                (group.blocks_per_chunk,), dtype=torch.int64, device=self.device
 +            )
-+            staged = group.gather_fn(idx_chunk, *group.layer_tensors)
-+            del staged
++            staged_1 = group.gather_fn(idx_1, *group.layer_tensors)
++            del staged_1
++            n_graphs += 1
++            if group.batch_chunks > 1:
++                idx_b = torch.zeros(
++                    (group.batch_chunks * group.blocks_per_chunk,),
++                    dtype=torch.int64,
++                    device=self.device,
++                )
++                staged_b = group.gather_batch_fn(idx_b, *group.layer_tensors)
++                del staged_b
++                n_graphs += 1
 +        self._sync_device(self.device)
 +        logger.info(
 +            "Pre-warmed %d TPU LMCache gather kernels in %.2fs",
-+            len(self.groups),
++            n_graphs,
 +            time.perf_counter() - t0,
 +        )
 +
@@ -498,6 +536,55 @@ index 0000000..1111111
 +                if not self._inflight_queue:
 +                    return
 +
++    def _gather_group_range(
++        self,
++        group: TPUObjectGroupSpec,
++        g_bids: Sequence[int],
++        start_chunk: int,
++        end_chunk: int,
++    ) -> tuple[list[tuple[int, int, int, torch.Tensor, list[bool]]], int]:
++        """Gather [start_chunk, end_chunk) on default TPU stream using fixed-shape batches.
++
++        Returns:
++            batches: list of ``(gid, pos_chunk, valid_chunks, staged_dev, chunk_non_null)``
++            staged_bytes: HBM bytes allocated for ``staged_dev`` tensors.
++        """
++        assert self.device is not None
++        bpc = group.blocks_per_chunk
++        bc = group.batch_chunks
++        batches: list[tuple[int, int, int, torch.Tensor, list[bool]]] = []
++        staged_bytes = 0
++        pos = start_chunk
++
++        while pos < end_chunk:
++            rem = end_chunk - pos
++            if rem == 1 or bc <= 1:
++                bids = list(g_bids[pos * bpc : (pos + 1) * bpc])
++                if any(bids):
++                    idx_dev = torch.tensor(bids, dtype=torch.int64, device=self.device)
++                    staged_dev = group.gather_fn(idx_dev, *group.layer_tensors)
++                    batches.append((group.group_id, pos, 1, staged_dev, [True]))
++                    staged_bytes += group.chunk_nbytes
++                pos += 1
++            else:
++                take = min(rem, bc)
++                non_null = [
++                    any(g_bids[(pos + i) * bpc : (pos + i + 1) * bpc])
++                    for i in range(take)
++                ]
++                if any(non_null):
++                    raw_bids = list(g_bids[pos * bpc : (pos + take) * bpc])
++                    if take < bc:
++                        raw_bids.extend([0] * ((bc - take) * bpc))
++                    idx_dev = torch.tensor(
++                        raw_bids, dtype=torch.int64, device=self.device
++                    )
++                    staged_dev = group.gather_batch_fn(idx_dev, *group.layer_tensors)
++                    batches.append((group.group_id, pos, take, staged_dev, non_null))
++                    staged_bytes += bc * group.chunk_nbytes
++                pos += take
++        return batches, staged_bytes
++
 +    @torch.inference_mode()
 +    def store_multigroup_sync(
 +        self,
@@ -537,117 +624,191 @@ index 0000000..1111111
 +    @torch.inference_mode()
 +    def store_multigroup_async(
 +        self,
-+        group_objs: Sequence[Sequence[Any]],
 +        block_ids: Sequence[Sequence[int]],
-+        num_chunks: int,
-+        on_complete: Callable[[bool], None],
++        prepare_fn: Callable[[], tuple[list[list[Any]], int, bool] | None],
++        commit_fn: Callable[[bool, bool], None],
 +    ) -> None:
-+        """Gather chunks on default TPU stream, overlap D2H on copy stream, commit off-thread."""
-+        if len(group_objs) != len(self.groups):
++        """Gather batched chunks on TPU, run ZMQ prepare + D2H + SHM copy + commit off-thread.
++
++        ``commit_fn(ok, needs_commit)`` is always invoked exactly once.
++        """
++        if len(block_ids) != len(self.groups):
 +            raise ValueError(
-+                f"Expected {len(self.groups)} object groups in STORE, got {len(group_objs)}"
++                f"Expected {len(self.groups)} block_id groups in STORE, got {len(block_ids)}"
 +            )
 +        device = self.device
 +        assert device is not None
 +
++        # Any previous step's parked D2H can start now: the current step's
++        # forward pass is already dispatched on TPU before wait_for_save().
++        self.notify_forward_dispatched()
++
++        num_chunks_local = min(
++            len(block_ids[gid]) // group.blocks_per_chunk
++            for gid, group in enumerate(self.groups)
++        )
++        if num_chunks_local <= 0:
++            commit_fn(True, False)
++            return
++
 +        if not self._has_async_stream:
++            prep = prepare_fn()
++            if prep is None:
++                commit_fn(False, False)
++                return
++            group_objs, srv_num_chunks, has_any = prep
++            if not has_any or srv_num_chunks == 0:
++                commit_fn(True, False)
++                return
 +            ok = True
 +            try:
-+                self.store_multigroup_sync(group_objs, block_ids, num_chunks)
++                self.store_multigroup_sync(group_objs, block_ids, srv_num_chunks)
 +            except Exception:
 +                logger.exception("TPU sync multi-group STORE transfer failed")
 +                ok = False
-+            on_complete(ok)
++            commit_fn(ok, True)
 +            return
 +
-+        work_items: list[tuple[TPUObjectGroupSpec, list[int], Any]] = []
++        # Estimate HBM staging footprint for the active groups/windows before
++        # running batched gathers on the default TPU stream.
 +        est_bytes = 0
-+        for gid, mem_objs in enumerate(group_objs):
-+            group = self.groups[gid]
-+            bpc = group.blocks_per_chunk
-+            g_bids = block_ids[gid]
-+            if len(g_bids) < num_chunks * bpc:
-+                raise ValueError(
-+                    f"TPU STORE block_ids underflow for group {gid}: "
-+                    f"got {len(g_bids)}, need {num_chunks * bpc}"
++        group_ranges: list[tuple[int, int]] = []
++        for gid, group in enumerate(self.groups):
++            if group.sw_size_chunks > 0:
++                start_c = max(0, num_chunks_local - group.sw_size_chunks)
++            else:
++                start_c = 0
++            group_ranges.append((start_c, num_chunks_local))
++            n_c = num_chunks_local - start_c
++            if n_c > 0:
++                n_full = n_c // group.batch_chunks
++                rem = n_c % group.batch_chunks
++                alloc_c = n_full * group.batch_chunks + (
++                    0 if rem == 0 else (1 if rem == 1 else group.batch_chunks)
 +                )
-+            for chunk_idx in range(min(num_chunks, len(mem_objs))):
-+                mem_obj = mem_objs[chunk_idx]
-+                if mem_obj is None:
-+                    continue
-+                chunk_bids = g_bids[chunk_idx * bpc : (chunk_idx + 1) * bpc]
-+                if not any(chunk_bids):
-+                    continue
-+                work_items.append((group, list(chunk_bids), mem_obj))
-+                est_bytes += group.chunk_nbytes
-+
-+        if not work_items:
-+            on_complete(True)
-+            return
++                est_bytes += alloc_c * group.chunk_nbytes
 +
 +        self._wait_for_inflight_budget(est_bytes)
 +
-+        # Phase 1: Fused compiled gathers on default TPU stream (ordered right
-+        # after the forward pass that populated KV blocks, before vLLM can reuse them).
-+        staged_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
-+        for group, chunk_bids, mem_obj in work_items:
-+            idx_dev = torch.tensor(chunk_bids, dtype=torch.int64, device=device)
-+            staged_dev = group.gather_fn(idx_dev, *group.layer_tensors)
-+            dst = mem_obj.tensor.view(group.dtype).view(group.chunk_shape)
-+            staged_pairs.append((staged_dev, dst))
++        # Phase 1 (main thread, default TPU stream): minimal batched fixed-shape
++        # gathers (3 launches per 8K store), ZERO ZMQ RPC on the critical path.
++        staged_batches: list[tuple[int, int, int, torch.Tensor, list[bool]]] = []
++        actual_bytes = 0
++        for gid, group in enumerate(self.groups):
++            start_c, end_c = group_ranges[gid]
++            g_batches, g_bytes = self._gather_group_range(
++                group, block_ids[gid], start_c, end_c
++            )
++            staged_batches.extend(g_batches)
++            actual_bytes += g_bytes
 +
-+        # Phase 2: Record completion of default-stream gathers WITHOUT immediately
-+        # flooding the host link, so vLLM's subsequent tiny sampled_token.cpu()
-+        # crosses first with zero head-of-line blocking.
++        if not staged_batches:
++            commit_fn(True, False)
++            return
++
++        # Phase 2: Record default-stream gather completion without flooding the
++        # host link so sampled_token.cpu() crosses first.
 +        ev_ready = torch.tpu.Event()
 +        ev_ready.record()
 +
-+        # Phase 3: On the background worker thread, wait for gathers, yield briefly
-+        # for sampled_token.cpu(), then stream chunk-by-chunk on _copy_stream.
 +        done_event = threading.Event()
 +        release_event = threading.Event()
 +        with self._inflight_lock:
 +            self._deferred_triggers.append(release_event)
-+        pending_pairs: list[tuple[torch.Tensor, torch.Tensor] | None] = list(
-+            staged_pairs
-+        )
 +        yield_s = self.d2h_yield_s
++        groups_ref = self.groups
 +
 +        def _finish_task() -> None:
 +            ok = True
++            needs_commit = False
++            host_copies: list[tuple[torch.Tensor, list[tuple[int, Any]]]] = []
 +            try:
-+                while not ev_ready.query():
-+                    time.sleep(0.001)
-+                if yield_s > 0.0:
-+                    release_event.wait(timeout=yield_s)
-+                with torch.inference_mode(), torch.tpu.stream(self._copy_stream):
-+                    for pair in pending_pairs:
-+                        if pair is None:
-+                            continue
-+                        staged_dev, dst = pair
-+                        dst.copy_(staged_dev, non_blocking=True)
-+                    ev_done = torch.tpu.Event()
-+                    ev_done.record()
-+                while not ev_done.query():
-+                    time.sleep(0.001)
++                # 1. Run ZMQ prepare_store off-thread while TPU computes!
++                prep = prepare_fn()
++                if prep is None:
++                    ok = False
++                else:
++                    group_objs, srv_num_chunks, has_any = prep
++                    if has_any and srv_num_chunks > 0:
++                        needs_commit = True
++                        # 2. Wait for default-stream gathers + next-step dispatch yield.
++                        while not ev_ready.query():
++                            time.sleep(0.0005)
++                        if yield_s > 0.0:
++                            release_event.wait(timeout=yield_s)
++
++                        # 3. Single contiguous D2H per group batch into normal host RAM
++                        #    (avoids stalling PJRT on unpinned /dev/shm page faults),
++                        #    freeing TPU HBM immediately after each transfer.
++                        with torch.inference_mode(), torch.tpu.stream(self._copy_stream):
++                            for idx in range(len(staged_batches)):
++                                gid, pos, take, staged_dev, non_null = staged_batches[idx]
++                                group = groups_ref[gid]
++                                mem_objs = group_objs[gid]
++                                max_c = min(srv_num_chunks, len(mem_objs))
++                                targets: list[tuple[int, Any]] = []
++                                for local_i in range(take):
++                                    c_idx = pos + local_i
++                                    if c_idx >= max_c or not non_null[local_i]:
++                                        continue
++                                    mem_obj = mem_objs[c_idx]
++                                    if mem_obj is not None:
++                                        targets.append((local_i, mem_obj))
++                                if not targets:
++                                    staged_batches[idx] = (gid, pos, take, None, non_null)  # type: ignore[assignment]
++                                    del staged_dev
++                                    continue
++
++                                bpc = group.blocks_per_chunk
++                                lo = targets[0][0]
++                                hi = targets[-1][0] + 1
++                                total_slots = staged_dev.shape[1] // bpc
++                                if lo == 0 and hi == total_slots:
++                                    src_dev = staged_dev
++                                else:
++                                    src_dev = staged_dev[:, lo * bpc : hi * bpc]
++                                host_buf = src_dev.to("cpu")
++                                staged_batches[idx] = (gid, pos, take, None, non_null)  # type: ignore[assignment]
++                                del src_dev, staged_dev
++                                rel_targets = [(li - lo, mo) for li, mo in targets]
++                                host_copies.append((host_buf, rel_targets, group))  # type: ignore[arg-type]
 +            except Exception:
 +                logger.exception("TPU async STORE transfer failed")
 +                ok = False
 +            finally:
-+                pending_pairs.clear()
++                # Release TPU HBM staging + inflight budget immediately before
++                # host-RAM -> POSIX SHM memcpy and ZMQ commit.
++                staged_batches.clear()
 +                done_event.set()
++
++            if ok and host_copies:
++                try:
++                    for host_buf, rel_targets, group in host_copies:  # type: ignore[misc]
++                        bpc = group.blocks_per_chunk
++                        for rel_i, mem_obj in rel_targets:
++                            chunk_cpu = host_buf[:, rel_i * bpc : (rel_i + 1) * bpc]
++                            dst = mem_obj.tensor.view(group.dtype).view(
++                                group.chunk_shape
++                            )
++                            dst.copy_(chunk_cpu)
++                except Exception:
++                    logger.exception("TPU async STORE host-to-SHM copy failed")
++                    ok = False
++                finally:
++                    host_copies.clear()
++
 +            try:
-+                on_complete(ok)
++                commit_fn(ok, needs_commit)
 +            except Exception:
 +                logger.exception("TPU async STORE completion callback failed")
 +
 +        fut = self._commit_executor.submit(_finish_task)
 +        entry = _InflightStoreEntry(
-+            done_event=done_event, nbytes=est_bytes, future=fut
++            done_event=done_event, nbytes=actual_bytes, future=fut
 +        )
 +        with self._inflight_lock:
 +            self._inflight_queue.append(entry)
-+            self._inflight_bytes += est_bytes
++            self._inflight_bytes += actual_bytes
 +
 +    @torch.inference_mode()
 +    def retrieve_multigroup(
@@ -817,29 +978,27 @@ index 7485223..2545da4 100644
          has_cuda = any(get_device(v).type == "cuda" for v in kv_caches.values())
          if has_cuda and engine_group_infos:
              from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
-@@ -921,6 +1001,48 @@ class EngineDrivenTransferContext(TransferContext):
+@@ -921,6 +1001,44 @@ class EngineDrivenTransferContext(TransferContext):
                  "Call register() before submit_store()."
              )
  
 +        if self._tpu_transfer_helper is not None:
 +            tpu_helper = self._tpu_transfer_helper
-+            with self._zmq_lock:
-+                prep = self._engine_driven_context.prepare_store_multigroup(
-+                    key, instance_id
-+                )
-+            if prep is None:
-+                future_err: MessagingFuture[bool] = MessagingFuture()
-+                future_err.set_result(False)
-+                return future_err
-+            group_objs, num_chunks, has_any = prep
-+            if not has_any or num_chunks == 0:
-+                future_noop: MessagingFuture[bool] = MessagingFuture()
-+                future_noop.set_result(True)
-+                return future_noop
-+
 +            future_tpu: MessagingFuture[bool] = MessagingFuture()
++            block_ids_copy = [list(g) for g in block_ids]
 +
-+            def _on_tpu_store_done(ok: bool) -> None:
++            def _prepare_tpu_store():
++                with self._zmq_lock:
++                    if self._engine_driven_context is None:
++                        return None
++                    return self._engine_driven_context.prepare_store_multigroup(
++                        key, instance_id
++                    )
++
++            def _on_tpu_store_done(ok: bool, needs_commit: bool) -> None:
++                if not needs_commit:
++                    future_tpu.set_result(bool(ok))
++                    return
 +                commit_ok = False
 +                try:
 +                    with self._zmq_lock:
@@ -854,17 +1013,17 @@ index 7485223..2545da4 100644
 +            try:
 +                with self._local_transfer_lock:
 +                    tpu_helper.store_multigroup_async(
-+                        group_objs, block_ids, num_chunks, _on_tpu_store_done
++                        block_ids_copy, _prepare_tpu_store, _on_tpu_store_done
 +                    )
 +            except Exception:
 +                logger.exception("TPU engine-driven multi-group STORE launch failed")
-+                _on_tpu_store_done(False)
++                _on_tpu_store_done(False, False)
 +            return future_tpu
 +
          if self._local_cache_context is not None:
              import lmcache.lmcache_native as lmcache_native
              from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
-@@ -1047,6 +1169,32 @@ class EngineDrivenTransferContext(TransferContext):
+@@ -1047,6 +1165,32 @@ class EngineDrivenTransferContext(TransferContext):
                  "Call register() before submit_retrieve()."
              )
  
@@ -897,7 +1056,7 @@ index 7485223..2545da4 100644
          if self._local_cache_context is not None:
              import lmcache.lmcache_native as lmcache_native
              from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
-@@ -1134,13 +1282,24 @@ class EngineDrivenTransferContext(TransferContext):
+@@ -1134,14 +1278,24 @@ class EngineDrivenTransferContext(TransferContext):
          return future
  
      def close(self) -> None:
