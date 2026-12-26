@@ -925,10 +925,15 @@ def _ensure_min_page_size(
 def _use_decoupled_swa_pools(vllm_config: VllmConfig) -> bool:
     """Whether to give Global and Sliding-Window attention groups independent
     BlockPools so bounded SWA windows do not tax Global KV per-token cost."""
+    kv_transfer_config = vllm_config.kv_transfer_config
+    kv_transfer_ok = (
+        kv_transfer_config is None
+        or kv_transfer_config.kv_connector == "LMCacheMPConnector"
+    )
     return (
         os.environ.get("VLLM_TPU_DECOUPLED_SWA_POOL", "0") == "1"
         and not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
-        and vllm_config.kv_transfer_config is None
+        and kv_transfer_ok
         and vllm_config.parallel_config.pipeline_parallel_size == 1
         and vllm_config.attention_config.hisparse_config is None
     )
