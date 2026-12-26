@@ -550,7 +550,7 @@ def _pallas_rpa_kernel_default(
         if m_q <= 256:
             bq, bkv_p = 16, 4
         else:
-            bq, bkv_p = 128, 8
+            bq, bkv_p = 128, 16
         out, new_kv = int4_global_ragged_paged_attention(
             query,
             key,

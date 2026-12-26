@@ -459,14 +459,14 @@ def _make_int4_global_rpa_kernel(
             acc_new = acc_prev * alpha + pv + p_vm
             return m_curr, l_new, acc_new
 
-        def _flash_step_dequant(
+        def _flash_step_dequant_fused(
             q_mat,       # [B, 128] bf16
             k_bf16,      # [BKV, 128] bf16 (already dequantized & pre-scaled when soft_cap is None)
             v_bf16,      # [BKV, 128] bf16 (already dequantized)
+            ones_128,    # [BKV, 128] bf16 (constant 1.0 to fuse sum(P) on 256-wide MXU)
             valid_mask,  # [B, BKV] bool OR None
             m_prev,      # [B, 1] f32
-            l_prev,      # [B, 1] f32
-            acc_prev,    # [B, 128] f32
+            acc_prev,    # [B, 256] f32 (cols 0..127 = PV, cols 128..255 = row-sum l)
         ):
             s = lax.dot_general(
                 q_mat,
@@ -486,15 +486,18 @@ def _make_int4_global_rpa_kernel(
             if valid_mask is not None:
                 p = jnp.where(valid_mask, p, jnp.float32(0.0))
             alpha = jnp.exp2(m_prev - m_curr)
-            l_new = l_prev * alpha + jnp.sum(p, axis=-1, keepdims=True)
-            pv = lax.dot_general(
+            # Fuse PV [B, 128] and sum(P) [B, 128] into one [B, BKV] @ [BKV, 256]
+            # matmul so TPU v6e's 256x256 MXU computes row-sum l in its upper 128
+            # columns for free, eliminating the costly [B, BKV] VPU reduction.
+            v_aug = jnp.concatenate([v_bf16, ones_128], axis=1)
+            pv_aug = lax.dot_general(
                 p.astype(jnp.bfloat16),
-                v_bf16,
+                v_aug,
                 (((1,), (0,)), ((), ())),
                 preferred_element_type=jnp.float32,
             )
-            acc_new = acc_prev * alpha + pv
-            return m_curr, l_new, acc_new
+            acc_new = acc_prev * alpha + pv_aug
+            return m_curr, acc_new
 
         def _unpack_pages_dequant(sem_idx, n_pages: int):
             """Unpack and directly dequantize [BKV, 128] K/V in O(BKV*128) VPU ops."""
@@ -504,30 +507,20 @@ def _make_int4_global_rpa_kernel(
                     page_x2_ref[sem_idx, PAGE_SIZE:PAGE_ROWS, :], jnp.bfloat16
                 ).astype(jnp.float32)
             else:
-                data_i32 = jnp.concatenate(
-                    [
-                        page_x2_ref[
-                            sem_idx,
-                            pi * PAGE_ROWS : pi * PAGE_ROWS + PAGE_SIZE,
-                            :,
-                        ].astype(jnp.int32)
-                        for pi in range(n_pages)
-                    ],
-                    axis=0,
+                page_x2_4d = page_x2_ref.reshape(
+                    2, page_x2_ref.shape[1] // PAGE_ROWS, PAGE_ROWS, HEAD_DIM
                 )
-                meta_f32 = jnp.concatenate(
-                    [
-                        pltpu.bitcast(
-                            page_x2_ref[
-                                sem_idx,
-                                pi * PAGE_ROWS + PAGE_SIZE : (pi + 1) * PAGE_ROWS,
-                                :,
-                            ],
-                            jnp.bfloat16,
-                        ).astype(jnp.float32)
-                        for pi in range(n_pages)
-                    ],
-                    axis=1,
+                data_i32 = (
+                    page_x2_4d[sem_idx, 0:n_pages, 0:PAGE_SIZE, :]
+                    .reshape(n_pages * PAGE_SIZE, HEAD_DIM)
+                    .astype(jnp.int32)
+                )
+                meta_3d = pltpu.bitcast(
+                    page_x2_4d[sem_idx, 0:n_pages, PAGE_SIZE:PAGE_ROWS, :],
+                    jnp.bfloat16,
+                ).astype(jnp.float32)
+                meta_f32 = jnp.transpose(meta_3d, (1, 0, 2)).reshape(
+                    META_ROWS, n_pages * PAGE_SIZE
                 )
 
             k_mul = sm_scale_log2e_f32 if soft_cap_py is None else jnp.float32(1.0)
@@ -677,8 +670,10 @@ def _make_int4_global_rpa_kernel(
             q_3d = q_tile_ref[0:bq_static, :, :]  # [bq_static, 32, 128]
             q0 = q_3d[:, 0:g, :].reshape(b_rows, HEAD_DIM)
             q1 = q_3d[:, g : 2 * g, :].reshape(b_rows, HEAD_DIM)
-            q0_sum = jnp.sum(q0.astype(jnp.float32), axis=-1, keepdims=True)
-            q1_sum = jnp.sum(q1.astype(jnp.float32), axis=-1, keepdims=True)
+            use_dequant_fused = (not is_decode) and (b_rows >= HEAD_DIM * 2)
+            if not use_dequant_fused:
+                q0_sum = jnp.sum(q0.astype(jnp.float32), axis=-1, keepdims=True)
+                q1_sum = jnp.sum(q1.astype(jnp.float32), axis=-1, keepdims=True)
 
             # Query position per row [b_rows, 1]
             q_row_tok = lax.broadcasted_iota(jnp.int32, (b_rows, 1), 0) // g
@@ -696,112 +691,180 @@ def _make_int4_global_rpa_kernel(
             else:
                 q_tree_bits = None
 
-            m0 = jnp.full((b_rows, 1), -jnp.inf, dtype=jnp.float32)
-            l0 = jnp.zeros((b_rows, 1), dtype=jnp.float32)
-            acc0 = jnp.zeros((b_rows, HEAD_DIM), dtype=jnp.float32)
-            m1 = jnp.full((b_rows, 1), -jnp.inf, dtype=jnp.float32)
-            l1 = jnp.zeros((b_rows, 1), dtype=jnp.float32)
-            acc1 = jnp.zeros((b_rows, HEAD_DIM), dtype=jnp.float32)
-
             k_iota = k_iota_bkv
 
-            def _run_blk(blk_idx, carry, use_mask: bool):
-                m0_c, l0_c, acc0_c, m1_c, l1_c, acc1_c = carry
-                cur_sem = blk_idx & 1
-                nxt_sem = cur_sem ^ 1
-                has_nxt = (blk_idx + 1) < num_blks_tile
+            if use_dequant_fused:
+                ones_128 = jnp.ones((step_toks, HEAD_DIM), dtype=jnp.bfloat16)
+                m0 = jnp.full((b_rows, 1), -jnp.inf, dtype=jnp.float32)
+                acc0 = jnp.zeros((b_rows, 2 * HEAD_DIM), dtype=jnp.float32)
+                m1 = jnp.full((b_rows, 1), -jnp.inf, dtype=jnp.float32)
+                acc1 = jnp.zeros((b_rows, 2 * HEAD_DIM), dtype=jnp.float32)
 
-                lax.cond(has_nxt, lambda: _start_blk(blk_idx + 1, nxt_sem), lambda: None)
-                _wait_blk(blk_idx, cur_sem)
+                def _run_blk_fused(blk_idx, carry, use_mask: bool):
+                    m0_c, acc0_c, m1_c, acc1_c = carry
+                    cur_sem = blk_idx & 1
+                    nxt_sem = cur_sem ^ 1
+                    has_nxt = (blk_idx + 1) < num_blks_tile
 
-                if not use_mask:
-                    vm = None
-                else:
-                    k_pos = blk_idx * step_toks + k_iota  # [1, step_toks]
-                    if has_tree_mask and not is_decode:
-                        k_local = k_pos - prefix_len
-                        in_prefix = k_pos < prefix_len
-                        in_tree = (k_local >= 0) & (k_local < q_len)
-                        k_local_safe = jnp.where(in_tree, k_local, 0).astype(jnp.uint32)
-                        bit_on = ((q_tree_bits >> k_local_safe) & jnp.uint32(1)) != 0
-                        vm = in_prefix | (in_tree & bit_on)
-                    else:
-                        vm = (k_pos <= q_pos) & (k_pos < kv_len)
-
-                # On prefill (b_rows >= 512 >> head_dim=128), direct [BKV, 128]
-                # dequant eliminates 5x [b_rows, BKV] VPU sweeps (~16-40x less
-                # VPU work than factored math); decode (b_rows=16) stays factored.
-                if not is_decode and b_rows >= HEAD_DIM * 2:
-                    k0_bf, v0_bf, k1_bf, v1_bf = _unpack_pages_dequant(cur_sem, n_pg)
-                    m0_c, l0_c, acc0_c = _flash_step_dequant(
-                        q0, k0_bf, v0_bf, vm, m0_c, l0_c, acc0_c
+                    lax.cond(
+                        has_nxt, lambda: _start_blk(blk_idx + 1, nxt_sem), lambda: None
                     )
-                    m1_c, l1_c, acc1_c = _flash_step_dequant(
-                        q1, k1_bf, v1_bf, vm, m1_c, l1_c, acc1_c
+                    _wait_blk(blk_idx, cur_sem)
+
+                    if not use_mask:
+                        vm = None
+                    else:
+                        k_pos = blk_idx * step_toks + k_iota  # [1, step_toks]
+                        if has_tree_mask:
+                            k_local = k_pos - prefix_len
+                            in_prefix = k_pos < prefix_len
+                            in_tree = (k_local >= 0) & (k_local < q_len)
+                            k_local_safe = jnp.where(in_tree, k_local, 0).astype(
+                                jnp.uint32
+                            )
+                            bit_on = (
+                                (q_tree_bits >> k_local_safe) & jnp.uint32(1)
+                            ) != 0
+                            vm = in_prefix | (in_tree & bit_on)
+                        else:
+                            vm = (k_pos <= q_pos) & (k_pos < kv_len)
+
+                    k0_bf, v0_bf, k1_bf, v1_bf = _unpack_pages_dequant(cur_sem, n_pg)
+                    m0_c, acc0_c = _flash_step_dequant_fused(
+                        q0, k0_bf, v0_bf, ones_128, vm, m0_c, acc0_c
+                    )
+                    m1_c, acc1_c = _flash_step_dequant_fused(
+                        q1, k1_bf, v1_bf, ones_128, vm, m1_c, acc1_c
+                    )
+                    return m0_c, acc0_c, m1_c, acc1_c
+
+                if has_tree_mask:
+                    m0, acc0, m1, acc1 = lax.fori_loop(
+                        0,
+                        num_blks_tile,
+                        lambda bi, c: _run_blk_fused(bi, c, True),
+                        (m0, acc0, m1, acc1),
+                    )
+                else:
+                    num_full_blks = jnp.minimum(
+                        num_blks_tile,
+                        jnp.minimum(min_q_pos_tile, kv_len) // step_toks,
+                    )
+                    carry = lax.fori_loop(
+                        0,
+                        num_full_blks,
+                        lambda bi, c: _run_blk_fused(bi, c, False),
+                        (m0, acc0, m1, acc1),
+                    )
+                    m0, acc0, m1, acc1 = lax.fori_loop(
+                        num_full_blks,
+                        num_blks_tile,
+                        lambda bi, c: _run_blk_fused(bi, c, True),
+                        carry,
+                    )
+
+                o0 = (
+                    acc0[:, 0:HEAD_DIM]
+                    / jnp.maximum(acc0[:, HEAD_DIM : HEAD_DIM + 1], 1e-12)
+                ).astype(jnp.bfloat16).reshape(bq_static, g, HEAD_DIM)
+                o1 = (
+                    acc1[:, 0:HEAD_DIM]
+                    / jnp.maximum(acc1[:, HEAD_DIM : HEAD_DIM + 1], 1e-12)
+                ).astype(jnp.bfloat16).reshape(bq_static, g, HEAD_DIM)
+            else:
+                m0 = jnp.full((b_rows, 1), -jnp.inf, dtype=jnp.float32)
+                l0 = jnp.zeros((b_rows, 1), dtype=jnp.float32)
+                acc0 = jnp.zeros((b_rows, HEAD_DIM), dtype=jnp.float32)
+                m1 = jnp.full((b_rows, 1), -jnp.inf, dtype=jnp.float32)
+                l1 = jnp.zeros((b_rows, 1), dtype=jnp.float32)
+                acc1 = jnp.zeros((b_rows, HEAD_DIM), dtype=jnp.float32)
+
+                def _run_blk(blk_idx, carry, use_mask: bool):
+                    m0_c, l0_c, acc0_c, m1_c, l1_c, acc1_c = carry
+                    cur_sem = blk_idx & 1
+                    nxt_sem = cur_sem ^ 1
+                    has_nxt = (blk_idx + 1) < num_blks_tile
+
+                    lax.cond(
+                        has_nxt, lambda: _start_blk(blk_idx + 1, nxt_sem), lambda: None
+                    )
+                    _wait_blk(blk_idx, cur_sem)
+
+                    if not use_mask:
+                        vm = None
+                    else:
+                        k_pos = blk_idx * step_toks + k_iota  # [1, step_toks]
+                        if has_tree_mask and not is_decode:
+                            k_local = k_pos - prefix_len
+                            in_prefix = k_pos < prefix_len
+                            in_tree = (k_local >= 0) & (k_local < q_len)
+                            k_local_safe = jnp.where(in_tree, k_local, 0).astype(
+                                jnp.uint32
+                            )
+                            bit_on = (
+                                (q_tree_bits >> k_local_safe) & jnp.uint32(1)
+                            ) != 0
+                            vm = in_prefix | (in_tree & bit_on)
+                        else:
+                            vm = (k_pos <= q_pos) & (k_pos < kv_len)
+
+                    qk0, qv0, qk1, qv1, meta_f32 = _unpack_pages(cur_sem, n_pg)
+                    if soft_cap_py is None:
+                        k0_s = meta_f32[0:1, :] * sm_scale_log2e_f32
+                        k1_s = meta_f32[2:3, :] * sm_scale_log2e_f32
+                        k0_m = meta_f32[4:5, :] * sm_scale_log2e_f32
+                        k1_m = meta_f32[6:7, :] * sm_scale_log2e_f32
+                    else:
+                        k0_s = meta_f32[0:1, :]
+                        k1_s = meta_f32[2:3, :]
+                        k0_m = meta_f32[4:5, :]
+                        k1_m = meta_f32[6:7, :]
+                    v0_s = meta_f32[1:2, :]
+                    v1_s = meta_f32[3:4, :]
+                    v0_m = meta_f32[5:6, :]
+                    v1_m = meta_f32[7:8, :]
+
+                    m0_c, l0_c, acc0_c = _flash_step_head(
+                        q0, q0_sum, qk0, qv0, k0_s, v0_s, k0_m, v0_m,
+                        vm, m0_c, l0_c, acc0_c,
+                    )
+                    m1_c, l1_c, acc1_c = _flash_step_head(
+                        q1, q1_sum, qk1, qv1, k1_s, v1_s, k1_m, v1_m,
+                        vm, m1_c, l1_c, acc1_c,
                     )
                     return m0_c, l0_c, acc0_c, m1_c, l1_c, acc1_c
 
-                qk0, qv0, qk1, qv1, meta_f32 = _unpack_pages(cur_sem, n_pg)
-                if soft_cap_py is None:
-                    k0_s = meta_f32[0:1, :] * sm_scale_log2e_f32
-                    k1_s = meta_f32[2:3, :] * sm_scale_log2e_f32
-                    k0_m = meta_f32[4:5, :] * sm_scale_log2e_f32
-                    k1_m = meta_f32[6:7, :] * sm_scale_log2e_f32
+                if has_tree_mask and not is_decode:
+                    m0, l0, acc0, m1, l1, acc1 = lax.fori_loop(
+                        0,
+                        num_blks_tile,
+                        lambda bi, c: _run_blk(bi, c, True),
+                        (m0, l0, acc0, m1, l1, acc1),
+                    )
                 else:
-                    k0_s = meta_f32[0:1, :]
-                    k1_s = meta_f32[2:3, :]
-                    k0_m = meta_f32[4:5, :]
-                    k1_m = meta_f32[6:7, :]
-                v0_s = meta_f32[1:2, :]
-                v1_s = meta_f32[3:4, :]
-                v0_m = meta_f32[5:6, :]
-                v1_m = meta_f32[7:8, :]
+                    num_full_blks = jnp.minimum(
+                        num_blks_tile,
+                        jnp.minimum(min_q_pos_tile, kv_len) // step_toks,
+                    )
+                    carry = lax.fori_loop(
+                        0,
+                        num_full_blks,
+                        lambda bi, c: _run_blk(bi, c, False),
+                        (m0, l0, acc0, m1, l1, acc1),
+                    )
+                    m0, l0, acc0, m1, l1, acc1 = lax.fori_loop(
+                        num_full_blks,
+                        num_blks_tile,
+                        lambda bi, c: _run_blk(bi, c, True),
+                        carry,
+                    )
 
-                m0_c, l0_c, acc0_c = _flash_step_head(
-                    q0, q0_sum, qk0, qv0, k0_s, v0_s, k0_m, v0_m,
-                    vm, m0_c, l0_c, acc0_c,
+                o0 = (acc0 / jnp.maximum(l0, 1e-12)).astype(jnp.bfloat16).reshape(
+                    bq_static, g, HEAD_DIM
                 )
-                m1_c, l1_c, acc1_c = _flash_step_head(
-                    q1, q1_sum, qk1, qv1, k1_s, v1_s, k1_m, v1_m,
-                    vm, m1_c, l1_c, acc1_c,
+                o1 = (acc1 / jnp.maximum(l1, 1e-12)).astype(jnp.bfloat16).reshape(
+                    bq_static, g, HEAD_DIM
                 )
-                return m0_c, l0_c, acc0_c, m1_c, l1_c, acc1_c
-
-            if has_tree_mask and not is_decode:
-                m0, l0, acc0, m1, l1, acc1 = lax.fori_loop(
-                    0,
-                    num_blks_tile,
-                    lambda bi, c: _run_blk(bi, c, True),
-                    (m0, l0, acc0, m1, l1, acc1),
-                )
-            else:
-                # Split into two clean branch-free loops so Mosaic keeps all
-                # accumulators in hardware VREGs with zero inner lax.cond spill:
-                #   Loop 1 [0 .. num_full_blks): 100% causally valid, zero masks.
-                #   Loop 2 [num_full_blks .. num_blks_tile): diagonal/tail masked.
-                num_full_blks = jnp.minimum(
-                    num_blks_tile,
-                    jnp.minimum(min_q_pos_tile, kv_len) // step_toks,
-                )
-                carry = lax.fori_loop(
-                    0,
-                    num_full_blks,
-                    lambda bi, c: _run_blk(bi, c, False),
-                    (m0, l0, acc0, m1, l1, acc1),
-                )
-                m0, l0, acc0, m1, l1, acc1 = lax.fori_loop(
-                    num_full_blks,
-                    num_blks_tile,
-                    lambda bi, c: _run_blk(bi, c, True),
-                    carry,
-                )
-
-            o0 = (acc0 / jnp.maximum(l0, 1e-12)).astype(jnp.bfloat16).reshape(
-                bq_static, g, HEAD_DIM
-            )
-            o1 = (acc1 / jnp.maximum(l1, 1e-12)).astype(jnp.bfloat16).reshape(
-                bq_static, g, HEAD_DIM
-            )
             o_tile_ref[0:bq_static, 0:g, :] = o0
             o_tile_ref[0:bq_static, g : 2 * g, :] = o1
 
@@ -2234,7 +2297,7 @@ def int4_global_ragged_paged_attention(
     has_tree = tree_ancestor_bits is not None
     if bkv_pages is None:
         if bq_prefill >= 64:
-            bkv_pages = 8
+            bkv_pages = 16
         else:
             bkv_pages = 4
     t_bits = (
