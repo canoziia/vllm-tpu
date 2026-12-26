@@ -1,17 +1,17 @@
 From: canoziia <canoziia@users.noreply.github.com>
-Subject: [PATCH] lmcache: async TPU multi-group engine_driven POSIX SHM transfer (Global INT4 + SWA)
+Subject: [PATCH] lmcache: async TPU multi-group engine_driven POSIX SHM transfer (lossless BF16 SWA + 8K checkpoint interval)
 
 Adds a fixed-shape, async multi-group TPU transfer backend for engine_driven
 POSIX SHM (L1 host RAM) and fs_native (L2 disk) caching on Google TPU:
 - TPUMultiGroupTransferHelper uses pre-warmed @torch.compile(backend='tpu')
-  read-only gather/unpack graphs + zero-allocation in-place index_copy_ scatter
-  (zero dynamic XLA shapes, zero recompilation).
+  read-only gather graphs + zero-allocation in-place index_copy_ scatter
+  (100% lossless native int16 Global + bfloat16 SWA, zero dynamic XLA shapes).
 - Overlaps non-blocking D2H copies on a dedicated torch.tpu.Stream with off-
   thread commit_store and bounded inflight HBM staging (default 256 MiB),
   wired into EngineDrivenTransferContext.flush_inflight_stores() and close().
-- Optional per-head symmetric INT8 wire packing (default on via
-  VLLM_TPU_LMCACHE_SWA_QUANT=int8; set none for lossless BF16) cuts SWA wire
-  traffic by 1.97x (0.9999 cosine similarity) and doubles L1/L2 SWA capacity.
+- Aligns intermediate chunked-prefill stores to VLLM_TPU_LMCACHE_STORE_INTERVAL
+  (default 8192 tokens, matching --prefix-cache-retention-interval) while
+  always storing full turn-end checkpoints on prefill completion and decode.
 - Bypasses CUDA-specific view edits and format discovery for TPU tensors while
   reading sliding-window sizes from vLLM KVCacheGroup.manager_config.params and
   providing a get_kv_cache_spec_kind fallback for newer vLLM releases.
@@ -157,20 +157,51 @@ index 22aad19..937a98b 100644
      layer_index_groups = [
          [layer_to_idx[name] for name in group.layer_names] for group in vllm_groups
      ]
+diff --git a/lmcache/integration/vllm/lmcache_mp_metadata.py b/lmcache/integration/vllm/lmcache_mp_metadata.py
+index 1111111..2222222 100644
+--- a/lmcache/integration/vllm/lmcache_mp_metadata.py
++++ b/lmcache/integration/vllm/lmcache_mp_metadata.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # Standard
++import os
+ from dataclasses import dataclass
+ from enum import Enum, auto
+ from typing import Any, Literal
+@@ -263,6 +264,19 @@ class LMCacheMPRequestMetadata:
+             allocated_tokens,
+             computed_tokens,
+         )
++        effective_available = min_available_tokens
++        if min_available_tokens < len(tracker.all_token_ids):
++            try:
++                store_interval = int(
++                    os.environ.get("VLLM_TPU_LMCACHE_STORE_INTERVAL", "8192")
++                )
++            except ValueError:
++                store_interval = 8192
++            if store_interval > lmcache_tokens_per_chunk:
++                effective_available = (
++                    min_available_tokens // store_interval
++                ) * store_interval
+-        num_staging_tokens = min_available_tokens - tracker.num_stored_tokens
++        num_staging_tokens = effective_available - tracker.num_stored_tokens
+         num_chunks = num_staging_tokens // lmcache_tokens_per_chunk
+ 
+         if num_chunks >= 1:
 diff --git a/lmcache/v1/multiprocess/transfer_context/tpu_transfer.py b/lmcache/v1/multiprocess/transfer_context/tpu_transfer.py
 new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/lmcache/v1/multiprocess/transfer_context/tpu_transfer.py
-@@ -0,0 +1,558 @@
+@@ -0,0 +1,472 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""TPU multi-group engine-driven transfer helper (HBM <-> POSIX SHM).
 +
 +Supports heterogeneous paged KV cache layouts on TPU (for example,
-+INT4 packed Global attention in ``int16`` + BF16 Sliding-Window attention
-+in ``bfloat16``) using pre-warmed ``@torch.compile(backend="tpu")``
-+fixed-shape per-chunk gather / INT8 unpack kernels, optional per-head
-+symmetric INT8 wire packing for BF16/FP16 sliding-window groups, and
++INT4 packed Global attention in ``int16`` + lossless BF16 Sliding-Window
++attention in ``bfloat16``) using pre-warmed ``@torch.compile(backend="tpu")``
++fixed-shape per-chunk gather kernels, zero-allocation in-place scatter, and
 +non-blocking ``torch.tpu.Stream`` D2H staging overlapped with TPU compute.
 +"""
 +
@@ -195,18 +226,6 @@ index 0000000..1111111
 +logger = init_logger(__name__)
 +
 +
-+def _parse_swa_quant_mode() -> str:
-+    raw = os.environ.get("VLLM_TPU_LMCACHE_SWA_QUANT", "int8").strip().lower()
-+    if raw in ("int8", "i8"):
-+        return "int8"
-+    if raw in ("none", "bf16", "off", "0", "false", ""):
-+        return "none"
-+    logger.warning(
-+        "Unknown VLLM_TPU_LMCACHE_SWA_QUANT=%r; falling back to 'int8'", raw
-+    )
-+    return "int8"
-+
-+
 +def _parse_async_store_enabled() -> bool:
 +    raw = os.environ.get("VLLM_TPU_LMCACHE_ASYNC_STORE", "1").strip().lower()
 +    return raw not in ("0", "false", "no", "off")
@@ -221,35 +240,11 @@ index 0000000..1111111
 +    return mb * 1024 * 1024
 +
 +
-+def _build_gather_raw():
++def _build_gather():
 +    def _gather(idx: torch.Tensor, *layers: torch.Tensor) -> torch.Tensor:
 +        return torch.stack([t.index_select(0, idx) for t in layers], dim=0)
 +
 +    return torch.compile(_gather, backend="tpu", fullgraph=True, dynamic=False)
-+
-+
-+def _build_gather_int8(orig_dtype: torch.dtype):
-+    def _gather_i8(idx: torch.Tensor, *layers: torch.Tensor) -> torch.Tensor:
-+        x = torch.stack([t.index_select(0, idx) for t in layers], dim=0)
-+        xf = torch.nan_to_num(x.float(), nan=0.0)
-+        amax = xf.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
-+        scale = amax / 127.0
-+        q = torch.round(xf / scale).clamp(-127.0, 127.0).to(torch.int8).view(torch.uint8)
-+        s_u8 = scale.to(orig_dtype).view(torch.uint8)
-+        return torch.cat([q, s_u8], dim=-1)
-+
-+    return torch.compile(_gather_i8, backend="tpu", fullgraph=True, dynamic=False)
-+
-+
-+def _build_unpack_int8(head_dim: int, orig_dtype: torch.dtype):
-+    scale_end = head_dim + 2
-+
-+    def _unpack_i8(packed: torch.Tensor) -> torch.Tensor:
-+        q = packed[..., :head_dim].view(torch.int8).float()
-+        s = packed[..., head_dim:scale_end].contiguous().view(orig_dtype).float()
-+        return (q * s).to(orig_dtype)
-+
-+    return torch.compile(_unpack_i8, backend="tpu", fullgraph=True, dynamic=False)
 +
 +
 +@dataclass(frozen=True)
@@ -264,16 +259,11 @@ index 0000000..1111111
 +    blocks_per_chunk: int
 +    sw_size_tokens: int
 +    sw_size_chunks: int
-+    kv_chunk_shape: tuple[int, ...]
-+    kv_dtype: torch.dtype
-+    wire_chunk_shape: tuple[int, ...]
-+    wire_dtype: torch.dtype
-+    wire_dtype_str: str
-+    wire_nbytes: int
-+    wire_pack: str  # "none" or "int8"
++    chunk_shape: tuple[int, ...]
++    dtype: torch.dtype
++    dtype_str: str
++    chunk_nbytes: int
 +    gather_fn: Callable[..., torch.Tensor]
-+    unpack_fn: Callable[[torch.Tensor], torch.Tensor] | None
-+    unpack_one_fn: Callable[[torch.Tensor], torch.Tensor] | None
 +
 +
 +@dataclass
@@ -303,7 +293,6 @@ index 0000000..1111111
 +
 +        kv_list = list(kv_caches.values())
 +        self.lmcache_chunk_size = int(lmcache_chunk_size)
-+        self.swa_quant_mode = _parse_swa_quant_mode()
 +        self.async_store_enabled = _parse_async_store_enabled()
 +        self.max_inflight_bytes = _parse_max_inflight_bytes()
 +        self.groups: list[TPUObjectGroupSpec] = []
@@ -317,12 +306,12 @@ index 0000000..1111111
 +            if self.device is None:
 +                self.device = first.device
 +            tail_shape = tuple(int(d) for d in first.shape[1:])
-+            kv_dtype = first.dtype
++            dtype = first.dtype
 +            for t in tensors[1:]:
-+                if tuple(int(d) for d in t.shape[1:]) != tail_shape or t.dtype != kv_dtype:
++                if tuple(int(d) for d in t.shape[1:]) != tail_shape or t.dtype != dtype:
 +                    raise ValueError(
 +                        f"TPU object group {gid} has mismatched layer shapes/dtypes: "
-+                        f"{tuple(t.shape)} ({t.dtype}) vs (*, {tail_shape}) ({kv_dtype})"
++                        f"{tuple(t.shape)} ({t.dtype}) vs (*, {tail_shape}) ({dtype})"
 +                    )
 +            tpb = int(info.tokens_per_block)
 +            if tpb <= 0:
@@ -335,34 +324,10 @@ index 0000000..1111111
 +            bpc = lmcache_chunk_size // tpb
 +            sw_tokens = int(info.sw_size_tokens)
 +            sw_chunks = math.ceil(sw_tokens / lmcache_chunk_size) if sw_tokens > 0 else -1
-+            kv_chunk_shape = (len(tensors), bpc, *tail_shape)
-+
-+            use_int8_wire = (
-+                self.swa_quant_mode == "int8"
-+                and sw_chunks > 0
-+                and kv_dtype in (torch.bfloat16, torch.float16)
-+                and len(tail_shape) >= 1
-+                and tail_shape[-1] >= 16
-+            )
-+            if use_int8_wire:
-+                head_dim = tail_shape[-1]
-+                wire_chunk_shape = (len(tensors), bpc, *tail_shape[:-1], head_dim + 2)
-+                wire_dtype = torch.uint8
-+                wire_pack = "int8"
-+                gather_fn = _build_gather_int8(kv_dtype)
-+                unpack_fn = _build_unpack_int8(head_dim, kv_dtype)
-+                unpack_one_fn = _build_unpack_int8(head_dim, kv_dtype)
-+            else:
-+                wire_chunk_shape = kv_chunk_shape
-+                wire_dtype = kv_dtype
-+                wire_pack = "none"
-+                gather_fn = _build_gather_raw()
-+                unpack_fn = None
-+                unpack_one_fn = None
-+
-+            wire_dtype_str = str(wire_dtype).split(".")[-1]
-+            elem_size = torch.empty((), dtype=wire_dtype).element_size()
-+            wire_nbytes = math.prod(wire_chunk_shape) * elem_size
++            chunk_shape = (len(tensors), bpc, *tail_shape)
++            dtype_str = str(dtype).split(".")[-1]
++            elem_size = torch.empty((), dtype=dtype).element_size()
++            chunk_nbytes = math.prod(chunk_shape) * elem_size
 +
 +            self.groups.append(
 +                TPUObjectGroupSpec(
@@ -374,23 +339,18 @@ index 0000000..1111111
 +                    blocks_per_chunk=bpc,
 +                    sw_size_tokens=sw_tokens,
 +                    sw_size_chunks=sw_chunks,
-+                    kv_chunk_shape=kv_chunk_shape,
-+                    kv_dtype=kv_dtype,
-+                    wire_chunk_shape=wire_chunk_shape,
-+                    wire_dtype=wire_dtype,
-+                    wire_dtype_str=wire_dtype_str,
-+                    wire_nbytes=wire_nbytes,
-+                    wire_pack=wire_pack,
-+                    gather_fn=gather_fn,
-+                    unpack_fn=unpack_fn,
-+                    unpack_one_fn=unpack_one_fn,
++                    chunk_shape=chunk_shape,
++                    dtype=dtype,
++                    dtype_str=dtype_str,
++                    chunk_nbytes=chunk_nbytes,
++                    gather_fn=_build_gather(),
 +                )
 +            )
 +
 +        assert self.device is not None
 +        self.num_layers = sum(len(g.layer_tensors) for g in self.groups)
 +        self.group_layouts: list[tuple[list[list[int]], list[str]]] = [
-+            ([list(g.wire_chunk_shape)], [g.wire_dtype_str]) for g in self.groups
++            ([list(g.chunk_shape)], [g.dtype_str]) for g in self.groups
 +        ]
 +        self.attn_window_chunks: list[int] = [g.sw_size_chunks for g in self.groups]
 +        self.blocks_per_chunk: list[int] = [g.blocks_per_chunk for g in self.groups]
@@ -424,18 +384,17 @@ index 0000000..1111111
 +
 +        logger.info(
 +            "Initialized TPUMultiGroupTransferHelper: device=%s, chunk_size=%d, "
-+            "swa_quant=%s, async_stream=%s, max_inflight_mb=%d, groups=%s",
++            "async_stream=%s, max_inflight_mb=%d, groups=%s",
 +            self.device,
 +            self.lmcache_chunk_size,
-+            self.swa_quant_mode,
 +            self._has_async_stream,
 +            self.max_inflight_bytes // (1024 * 1024),
 +            [
 +                (
 +                    f"g{g.group_id}(eg={g.engine_group_id}, layers={len(g.layer_tensors)}, "
-+                    f"bpc={g.blocks_per_chunk}, wire_shape={g.wire_chunk_shape}, "
-+                    f"wire_dtype={g.wire_dtype_str}, pack={g.wire_pack}, "
-+                    f"wire_mb={g.wire_nbytes / 1048576:.2f}, sw_chunks={g.sw_size_chunks})"
++                    f"bpc={g.blocks_per_chunk}, shape={g.chunk_shape}, "
++                    f"dtype={g.dtype_str}, chunk_mb={g.chunk_nbytes / 1048576:.2f}, "
++                    f"sw_chunks={g.sw_size_chunks})"
 +                )
 +                for g in self.groups
 +            ],
@@ -443,7 +402,7 @@ index 0000000..1111111
 +
 +    @torch.inference_mode()
 +    def _warmup_kernels(self) -> None:
-+        """Pre-compile read-only gather and unpack graphs using null block 0."""
++        """Pre-compile read-only gather graphs using null block 0."""
 +        assert self.device is not None
 +        if self.device.type != "tpu":
 +            return
@@ -453,23 +412,17 @@ index 0000000..1111111
 +                (group.blocks_per_chunk,), dtype=torch.int64, device=self.device
 +            )
 +            staged = group.gather_fn(idx_chunk, *group.layer_tensors)
-+            if group.unpack_fn is not None:
-+                _ = group.unpack_fn(staged)
-+            if group.unpack_one_fn is not None:
-+                _ = group.unpack_one_fn(staged[:, :1].contiguous())
 +            del staged
 +        self._sync_device(self.device)
 +        logger.info(
-+            "Pre-warmed %d TPU LMCache gather/unpack kernel sets in %.2fs",
++            "Pre-warmed %d TPU LMCache gather kernels in %.2fs",
 +            len(self.groups),
 +            time.perf_counter() - t0,
 +        )
 +
 +    def layout_desc(self, gid: int = 0) -> MemoryLayoutDesc:
 +        g = self.groups[gid]
-+        return MemoryLayoutDesc(
-+            shapes=[torch.Size(g.wire_chunk_shape)], dtypes=[g.wire_dtype]
-+        )
++        return MemoryLayoutDesc(shapes=[torch.Size(g.chunk_shape)], dtypes=[g.dtype])
 +
 +    @staticmethod
 +    def _sync_device(device: torch.device) -> None:
@@ -541,7 +494,7 @@ index 0000000..1111111
 +                    continue
 +                idx_dev = torch.tensor(chunk_bids, dtype=torch.int64, device=device)
 +                staged_dev = group.gather_fn(idx_dev, *group.layer_tensors)
-+                dst = mem_obj.tensor.view(group.wire_dtype).view(group.wire_chunk_shape)
++                dst = mem_obj.tensor.view(group.dtype).view(group.chunk_shape)
 +                dst.copy_(staged_dev)
 +
 +    @torch.inference_mode()
@@ -589,7 +542,7 @@ index 0000000..1111111
 +                if not any(chunk_bids):
 +                    continue
 +                work_items.append((group, list(chunk_bids), mem_obj))
-+                est_bytes += group.wire_nbytes
++                est_bytes += group.chunk_nbytes
 +
 +        if not work_items:
 +            on_complete(True)
@@ -603,7 +556,7 @@ index 0000000..1111111
 +        for group, chunk_bids, mem_obj in work_items:
 +            idx_dev = torch.tensor(chunk_bids, dtype=torch.int64, device=device)
 +            staged_dev = group.gather_fn(idx_dev, *group.layer_tensors)
-+            dst = mem_obj.tensor.view(group.wire_dtype).view(group.wire_chunk_shape)
++            dst = mem_obj.tensor.view(group.dtype).view(group.chunk_shape)
 +            staged_pairs.append((staged_dev, dst))
 +
 +        # Phase 2: Issue non-blocking D2H copies on dedicated TPU copy stream.
@@ -685,30 +638,23 @@ index 0000000..1111111
 +                    continue
 +
 +                local_skip = max(0, skip_blocks - chunk_start)
-+                src_cpu = mem_obj.tensor.view(group.wire_dtype).view(
-+                    group.wire_chunk_shape
-+                )
++                src_cpu = mem_obj.tensor.view(group.dtype).view(group.chunk_shape)
 +
 +                # Fast fixed-shape path: all blocks in chunk are valid and non-null.
 +                if local_skip == 0 and all(b > 0 for b in chunk_bids):
 +                    idx_dev = torch.tensor(chunk_bids, dtype=torch.int64, device=device)
 +                    staged_dev = src_cpu.to(device)
-+                    if group.unpack_fn is not None:
-+                        staged_dev = group.unpack_fn(staged_dev)
 +                    for layer_idx, t in enumerate(group.layer_tensors):
 +                        t.index_copy_(0, idx_dev, staged_dev[layer_idx])
 +                    did_write = True
 +                else:
-+                    # Partial-chunk or mixed-null fallback: one block at a time
-+                    # with pre-warmed fixed shape (1,).
++                    # Partial-chunk or mixed-null fallback: one block at a time.
 +                    for j in range(local_skip, bpc):
 +                        bid = int(chunk_bids[j])
 +                        if bid <= 0:
 +                            continue
 +                        idx_one = torch.tensor([bid], dtype=torch.int64, device=device)
 +                        blk_dev = src_cpu[:, j : j + 1].contiguous().to(device)
-+                        if group.unpack_one_fn is not None:
-+                            blk_dev = group.unpack_one_fn(blk_dev)
 +                        for layer_idx, t in enumerate(group.layer_tensors):
 +                            t.index_copy_(0, idx_one, blk_dev[layer_idx])
 +                        did_write = True
@@ -771,7 +717,7 @@ index 7485223..2545da4 100644
 +                    block_size=int(g0.tokens_per_block),
 +                    num_layers=int(tpu_helper.num_layers),
 +                    hidden_dim_size=1,
-+                    dtype_str=g0.wire_dtype_str,
++                    dtype_str=g0.dtype_str,
 +                    use_mla=False,
 +                    num_physical_slots=lmcache_chunk_size,
 +                    group_layouts=tpu_helper.group_layouts,

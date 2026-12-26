@@ -48,6 +48,7 @@ ENABLE_LMCACHE="${ENABLE_LMCACHE:-0}"
 LMCACHE_HOST="${LMCACHE_HOST:-127.0.0.1}"
 LMCACHE_PORT="${LMCACHE_PORT:-5556}"
 LMCACHE_CHUNK_SIZE="${LMCACHE_CHUNK_SIZE:-1024}"
+LMCACHE_STORE_INTERVAL="${VLLM_TPU_LMCACHE_STORE_INTERVAL:-8192}"
 LMCACHE_LOAD_FAILURE_POLICY="${LMCACHE_LOAD_FAILURE_POLICY:-recompute}"
 
 # NHD achieves exact 2.0x INT8 KV compression for num_kv_heads=2, head_dim=128
@@ -96,7 +97,7 @@ export VLLM_TPU_TREE_DFLASH2="${VLLM_TPU_TREE_DFLASH2:-0}"
 export VLLM_TPU_TREE_SIZE="${VLLM_TPU_TREE_SIZE:-32}"
 export VLLM_TPU_INT8_KV_K_SCALE="${VLLM_TPU_INT8_KV_K_SCALE:-0.0625}"
 export VLLM_TPU_INT8_KV_V_SCALE="${VLLM_TPU_INT8_KV_V_SCALE:-0.0625}"
-export VLLM_TPU_LMCACHE_SWA_QUANT="${VLLM_TPU_LMCACHE_SWA_QUANT:-int8}"
+export VLLM_TPU_LMCACHE_STORE_INTERVAL="${LMCACHE_STORE_INTERVAL}"
 export VLLM_TPU_LMCACHE_ASYNC_STORE="${VLLM_TPU_LMCACHE_ASYNC_STORE:-1}"
 export VLLM_TPU_LMCACHE_MAX_INFLIGHT_MB="${VLLM_TPU_LMCACHE_MAX_INFLIGHT_MB:-256}"
 export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="${TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT:-/content/tpu_compile_cache}"
@@ -151,7 +152,7 @@ fi
 
 if [[ "${ENABLE_LMCACHE}" == "1" ]]; then
   ARGS+=(
-    --prefix-cache-retention-interval "${LMCACHE_CHUNK_SIZE}"
+    --prefix-cache-retention-interval "${LMCACHE_STORE_INTERVAL}"
     --kv-transfer-config "{\"kv_connector\":\"LMCacheMPConnector\",\"kv_connector_module_path\":\"lmcache.integration.vllm.lmcache_mp_connector\",\"kv_role\":\"kv_both\",\"kv_load_failure_policy\":\"${LMCACHE_LOAD_FAILURE_POLICY}\",\"kv_connector_extra_config\":{\"lmcache.mp.host\":\"${LMCACHE_HOST}\",\"lmcache.mp.port\":${LMCACHE_PORT},\"lmcache.mp.mp_transfer_mode\":\"engine_driven\"}}"
   )
 fi
