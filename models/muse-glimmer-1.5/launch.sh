@@ -3,7 +3,7 @@
 #   - Fractional Q4 W4A8 Pallas TPU kernels
 #   - On-demand CPU vision encoder offload (VLLM_TPU_OFFLOAD_VISION=1, +1.54 GiB HBM)
 #   - Mixed-precision KV cache: 13 Global Asymmetric INT4 (3.45 KiB/tok) + 39 SWA-2048 BF16 (int4_swa_bf16)
-#   - Adaptive DFlash2 + runtime Tree-DFlash2 (auto-disabled above c=4 for zero-regression c=128 decode)
+#   - Adaptive W4A8 DFlash2 + runtime Tree-DFlash2 (K=15/7/3 up to c=64 under token budget=256, auto-off above c=64)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,20 +21,20 @@ PORT="${VLLM_PORT:-8000}"
 API_KEY="${VLLM_API_KEY:-tpu-local-key}"
 
 KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-int4_swa_bf16}"
-MAX_MODEL_LEN="${MAX_MODEL_LEN:-131072}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-524288}"
 ENABLE_DFLASH2="${ENABLE_DFLASH2:-1}"
 NUM_SPEC_TOKENS="${NUM_SPEC_TOKENS:-31}"
-# Adaptive DFlash2 disables drafting above VLLM_TPU_SPEC_MAX_CONCURRENCY=4, so
-# MAX_NUM_SEQS=128 runs both low-concurrency DFlash2/Tree-DFlash2 and zero-regression
-# 128-way high-concurrency decode in one server (~2.2M+ Global INT4 tokens!).
+# Adaptive W4A8 DFlash2 scales K(c) across c=1..64 under VLLM_TPU_SPEC_TOKEN_BUDGET=256
+# (K=15 for c<=16, K=7 for c<=32, K=3 for c<=64) and disables drafting above c=64
+# for zero-regression 128-way decode (2.45M Global INT4 tokens + 600 SWA blocks at 512K!).
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-128}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.85}"
 # Static KV budget in bytes (mirrors vllm-sm80's --kv-cache-memory). Pins exact
-# group_num_blocks=[22856, 384] (2,925,568 Global INT4 tokens = 22.32x 131K +
-# 384 SWA blocks = 12.40 GiB), skips profile_run, keeps XLA compile cache
-# stable across restarts, and holds <=30.68 / 31.24 GiB HBM under 122.7K cold
-# prefill + 1120px image + structured outputs. Set to "" to fall back to
+# group_num_blocks=[19165, 600] (2,453,120 Global INT4 tokens = 4.68x 512K +
+# 600 SWA blocks = 4.32 GiB supporting 35 simultaneous full-window long contexts),
+# skips profile_run, keeps XLA compile cache stable across restarts, and holds
+# <=29.79 / 31.24 GiB HBM at idle/steady-state. Set to "" to fall back to
 # GPU_MEMORY_UTILIZATION.
 KV_CACHE_MEMORY_BYTES="${KV_CACHE_MEMORY_BYTES:-13314398618}"
 STRUCTURED_OUTPUTS_CONFIG="${STRUCTURED_OUTPUTS_CONFIG:-{\"backend\":\"auto\",\"disable_any_whitespace\":false}}"
@@ -71,11 +71,14 @@ export VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-NHD}"
 export VLLM_TPU_OFFLOAD_VISION="${VLLM_TPU_OFFLOAD_VISION:-1}"
 export VLLM_TPU_VISION_ON_CPU="${VLLM_TPU_VISION_ON_CPU:-1}"
 export VLLM_TPU_DECOUPLED_SWA_POOL="${VLLM_TPU_DECOUPLED_SWA_POOL:-1}"
-export VLLM_TPU_SWA_POOL_BLOCKS="${VLLM_TPU_SWA_POOL_BLOCKS:-384}"
+export VLLM_TPU_SWA_POOL_BLOCKS="${VLLM_TPU_SWA_POOL_BLOCKS:-600}"
 export VLLM_TPU_DRAFT_SWA_POOL_BLOCKS="${VLLM_TPU_DRAFT_SWA_POOL_BLOCKS:-208}"
-export VLLM_TPU_SPEC_MAX_CONCURRENCY="${VLLM_TPU_SPEC_MAX_CONCURRENCY:-4}"
+export VLLM_TPU_FQ4_DRAFTER_W4A8="${VLLM_TPU_FQ4_DRAFTER_W4A8:-1}"
+export VLLM_TPU_SPEC_MAX_CONCURRENCY="${VLLM_TPU_SPEC_MAX_CONCURRENCY:-64}"
+export VLLM_TPU_SPEC_TOKEN_BUDGET="${VLLM_TPU_SPEC_TOKEN_BUDGET:-256}"
 export VLLM_TPU_HYBRID_BATCHED_RPA="${VLLM_TPU_HYBRID_BATCHED_RPA:-1}"
 export VLLM_TPU_BATCHED_RPA_DECODE_MAX_BKV_SZ="${VLLM_TPU_BATCHED_RPA_DECODE_MAX_BKV_SZ:-512}"
+export VLLM_TPU_BATCHED_RPA_VERIFY_PREFILL_TUNING="${VLLM_TPU_BATCHED_RPA_VERIFY_PREFILL_TUNING:-1}"
 export VLLM_TPU_FQ4_FUSED_SWIGLU="${VLLM_TPU_FQ4_FUSED_SWIGLU:-1}"
 export VLLM_TPU_FQ4_FUSED_MLP_PREFILL="${VLLM_TPU_FQ4_FUSED_MLP_PREFILL:-0}"
 export VLLM_TPU_TREE_DFLASH2="${VLLM_TPU_TREE_DFLASH2:-0}"
