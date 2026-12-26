@@ -167,6 +167,7 @@ class DFlash2Proposer(DFlashProposer):
         )
         self._step_tree_enabled: bool = self._default_tree_enabled
         self._step_tree_size: int = self._default_tree_size
+        self._step_override_max_block: int | None = None
         self.use_confidence_head: bool = bool(spec.enable_adaptive_verification)
         self._draft_confidences: DraftConfidences | None = None
         self._last_draft_trees: list[DraftTreeBatch] | None = None
@@ -182,16 +183,41 @@ class DFlash2Proposer(DFlashProposer):
         """Native query block size for the DFlash2 drafter backbone."""
         return self._draft_block_size
 
+    def _step_block_size(self, num_reqs: int) -> int:
+        blk = super()._step_block_size(num_reqs)
+        if self._step_override_max_block is not None:
+            blk = min(blk, self._step_override_max_block)
+        return blk
+
     def configure_step_controls(
-        self, spec_control_overrides: dict[str, dict[str, Any]] | None
+        self,
+        spec_control_overrides: dict[str, dict[str, Any]] | None,
+        num_scheduled_reqs: int | None = None,
     ) -> None:
-        """Apply per-step runtime controls from SchedulerOutput (tree_dflash2, tree_size)."""
+        """Apply per-step runtime controls from SchedulerOutput (spec_k, tree_dflash2, tree_size)."""
         max_tree_cap = min(32, 1 + self.speculative_config.num_speculative_tokens)
+        self._step_override_max_block = None
         if not spec_control_overrides:
             self._step_tree_enabled = self._default_tree_enabled
             self._step_tree_size = max(2, min(max_tree_cap, self._default_tree_size))
             self._step_tree_req_ids = set()
             return
+        if (
+            self._spec_token_budget() > 0
+            and num_scheduled_reqs is not None
+            and num_scheduled_reqs > 0
+            and len(spec_control_overrides) >= num_scheduled_reqs
+        ):
+            ks = [ctrl.get("spec_k") for ctrl in spec_control_overrides.values()]
+            if all(k is not None for k in ks):
+                max_k = max(int(k) for k in ks if k is not None)
+                if max_k > 0:
+                    need_blk = max_k + 1
+                    pow2 = 2
+                    while pow2 < need_blk and pow2 < self.block_size:
+                        pow2 *= 2
+                    if pow2 < self.block_size:
+                        self._step_override_max_block = pow2
         tree_req_ids = {
             req_id
             for req_id, ctrl in spec_control_overrides.items()

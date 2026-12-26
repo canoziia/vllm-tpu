@@ -655,6 +655,13 @@ class DFlashProposer:
             if blk < 2:
                 continue
             pairs.add((self._get_padded_len(c * blk), blk))
+        # Also warm smaller per-request spec_k override draft tiers (e.g.
+        # budget=128 geometry on a budget=256 server) so runtime --spec-k
+        # shrinking never triggers mid-serving recompilation.
+        if budget >= 256:
+            for extra_toks, extra_blk in ((64, 4), (128, 8), (128, 4), (128, 2)):
+                if extra_blk <= self.block_size and extra_toks <= self._max_draft_tokens():
+                    pairs.add((self._get_padded_len(extra_toks), extra_blk))
         return sorted(pairs, key=lambda pair: (pair[0], -pair[1]))
 
     def _get_padded_len(self, target_len: int) -> int:

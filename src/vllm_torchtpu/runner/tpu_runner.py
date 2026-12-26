@@ -7086,7 +7086,8 @@ class TPUModelRunner(GPUModelRunner):
         ):
             if isinstance(self.drafter, DFlash2Proposer):
                 self.drafter.configure_step_controls(
-                    getattr(scheduler_output, "spec_control_overrides", None)
+                    getattr(scheduler_output, "spec_control_overrides", None),
+                    num_scheduled_reqs=len(scheduler_output.num_scheduled_tokens),
                 )
             if is_spec_step:
                 with self._stage_timing.stage("draft_propose"):
