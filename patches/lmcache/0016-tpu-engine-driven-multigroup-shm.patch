@@ -194,7 +194,7 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/lmcache/v1/multiprocess/transfer_context/tpu_transfer.py
-@@ -0,0 +1,472 @@
+@@ -0,0 +1,494 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""TPU multi-group engine-driven transfer helper (HBM <-> POSIX SHM).
 +
@@ -238,6 +238,15 @@ index 0000000..1111111
 +    except ValueError:
 +        mb = 256
 +    return mb * 1024 * 1024
++
++
++def _parse_d2h_yield_seconds() -> float:
++    raw = os.environ.get("VLLM_TPU_LMCACHE_D2H_YIELD_MS", "4").strip()
++    try:
++        ms = max(0.0, float(raw))
++    except ValueError:
++        ms = 4.0
++    return ms / 1000.0
 +
 +
 +def _build_gather():
@@ -295,6 +304,7 @@ index 0000000..1111111
 +        self.lmcache_chunk_size = int(lmcache_chunk_size)
 +        self.async_store_enabled = _parse_async_store_enabled()
 +        self.max_inflight_bytes = _parse_max_inflight_bytes()
++        self.d2h_yield_s = _parse_d2h_yield_seconds()
 +        self.groups: list[TPUObjectGroupSpec] = []
 +        self.device: torch.device | None = None
 +
@@ -559,30 +569,42 @@ index 0000000..1111111
 +            dst = mem_obj.tensor.view(group.dtype).view(group.chunk_shape)
 +            staged_pairs.append((staged_dev, dst))
 +
-+        # Phase 2: Issue non-blocking D2H copies on dedicated TPU copy stream.
++        # Phase 2: Record completion of default-stream gathers WITHOUT immediately
++        # flooding the host link, so vLLM's subsequent tiny sampled_token.cpu()
++        # crosses first with zero head-of-line blocking.
 +        ev_ready = torch.tpu.Event()
 +        ev_ready.record()
-+        with torch.tpu.stream(self._copy_stream):
-+            self._copy_stream.wait_event(ev_ready)
-+            for staged_dev, dst in staged_pairs:
-+                dst.copy_(staged_dev, non_blocking=True)
-+            ev_done = torch.tpu.Event()
-+            ev_done.record()
 +
-+        # Phase 3: Poll event completion, release TPU staging tensors, and commit off-thread.
++        # Phase 3: On the background worker thread, wait for gathers, yield briefly
++        # for sampled_token.cpu(), then stream chunk-by-chunk on _copy_stream.
 +        done_event = threading.Event()
-+        staged_refs = [pair[0] for pair in staged_pairs]
++        pending_pairs: list[tuple[torch.Tensor, torch.Tensor] | None] = list(
++            staged_pairs
++        )
++        yield_s = self.d2h_yield_s
 +
 +        def _finish_task() -> None:
 +            ok = True
 +            try:
++                while not ev_ready.query():
++                    time.sleep(0.001)
++                if yield_s > 0.0:
++                    time.sleep(yield_s)
++                with torch.inference_mode(), torch.tpu.stream(self._copy_stream):
++                    for pair in pending_pairs:
++                        if pair is None:
++                            continue
++                        staged_dev, dst = pair
++                        dst.copy_(staged_dev, non_blocking=True)
++                    ev_done = torch.tpu.Event()
++                    ev_done.record()
 +                while not ev_done.query():
 +                    time.sleep(0.001)
 +            except Exception:
-+                logger.exception("TPU async STORE event wait failed")
++                logger.exception("TPU async STORE transfer failed")
 +                ok = False
 +            finally:
-+                staged_refs.clear()
++                pending_pairs.clear()
 +                done_event.set()
 +            try:
 +                on_complete(ok)
