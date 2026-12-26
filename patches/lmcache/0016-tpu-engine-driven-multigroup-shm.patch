@@ -189,12 +189,27 @@ index 1111111..2222222 100644
          num_chunks = num_staging_tokens // lmcache_tokens_per_chunk
  
          if num_chunks >= 1:
+diff --git a/lmcache/integration/vllm/lmcache_mp_connector.py b/lmcache/integration/vllm/lmcache_mp_connector.py
+index 1111111..2222222 100644
+--- a/lmcache/integration/vllm/lmcache_mp_connector.py
++++ b/lmcache/integration/vllm/lmcache_mp_connector.py
+@@ -1053,6 +1053,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+             request_configs_list.append(meta.request_configs)
+ 
+         if len(request_ids) == 0:
++            t_ctx = getattr(getattr(self, "worker_adapter", None), "transfer_ctx", None)
++            notify_fn = getattr(t_ctx, "notify_forward_dispatched", None)
++            if notify_fn is not None:
++                notify_fn()
+             if self.dispatcher is not None:
+                 dispatch(self.dispatcher, "wait_for_save", event=None)
+             return
 diff --git a/lmcache/v1/multiprocess/transfer_context/tpu_transfer.py b/lmcache/v1/multiprocess/transfer_context/tpu_transfer.py
 new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/lmcache/v1/multiprocess/transfer_context/tpu_transfer.py
-@@ -0,0 +1,494 @@
+@@ -0,0 +1,509 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""TPU multi-group engine-driven transfer helper (HBM <-> POSIX SHM).
 +
@@ -241,11 +256,11 @@ index 0000000..1111111
 +
 +
 +def _parse_d2h_yield_seconds() -> float:
-+    raw = os.environ.get("VLLM_TPU_LMCACHE_D2H_YIELD_MS", "4").strip()
++    raw = os.environ.get("VLLM_TPU_LMCACHE_D2H_YIELD_MS", "25").strip()
 +    try:
 +        ms = max(0.0, float(raw))
 +    except ValueError:
-+        ms = 4.0
++        ms = 25.0
 +    return ms / 1000.0
 +
 +
@@ -389,6 +404,7 @@ index 0000000..1111111
 +        self._inflight_lock = threading.Lock()
 +        self._inflight_queue: deque[_InflightStoreEntry] = deque()
 +        self._inflight_bytes = 0
++        self._deferred_triggers: list[threading.Event] = []
 +
 +        self._warmup_kernels()
 +
@@ -455,8 +471,19 @@ index 0000000..1111111
 +                oldest = self._inflight_queue[0]
 +            oldest.done_event.wait()
 +
++    def notify_forward_dispatched(self) -> None:
++        """Release parked D2H stores once the next step's H2D & TPU forward are in flight."""
++        with self._inflight_lock:
++            if not self._deferred_triggers:
++                return
++            triggers = self._deferred_triggers
++            self._deferred_triggers = []
++        for ev in triggers:
++            ev.set()
++
 +    def flush_inflight_stores(self) -> None:
 +        """Block until all asynchronous TPU store copies and commits finish."""
++        self.notify_forward_dispatched()
 +        while True:
 +            with self._inflight_lock:
 +                if not self._inflight_queue:
@@ -578,6 +605,9 @@ index 0000000..1111111
 +        # Phase 3: On the background worker thread, wait for gathers, yield briefly
 +        # for sampled_token.cpu(), then stream chunk-by-chunk on _copy_stream.
 +        done_event = threading.Event()
++        release_event = threading.Event()
++        with self._inflight_lock:
++            self._deferred_triggers.append(release_event)
 +        pending_pairs: list[tuple[torch.Tensor, torch.Tensor] | None] = list(
 +            staged_pairs
 +        )
@@ -589,7 +619,7 @@ index 0000000..1111111
 +                while not ev_ready.query():
 +                    time.sleep(0.001)
 +                if yield_s > 0.0:
-+                    time.sleep(yield_s)
++                    release_event.wait(timeout=yield_s)
 +                with torch.inference_mode(), torch.tpu.stream(self._copy_stream):
 +                    for pair in pending_pairs:
 +                        if pair is None:
@@ -867,7 +897,7 @@ index 7485223..2545da4 100644
          if self._local_cache_context is not None:
              import lmcache.lmcache_native as lmcache_native
              from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
-@@ -1134,13 +1282,20 @@ class EngineDrivenTransferContext(TransferContext):
+@@ -1134,13 +1282,24 @@ class EngineDrivenTransferContext(TransferContext):
          return future
  
      def close(self) -> None:
@@ -889,3 +919,7 @@ index 7485223..2545da4 100644
 -        pass
 +        if self._tpu_transfer_helper is not None:
 +            self._tpu_transfer_helper.flush_inflight_stores()
++
++    def notify_forward_dispatched(self) -> None:
++        if self._tpu_transfer_helper is not None:
++            self._tpu_transfer_helper.notify_forward_dispatched()
