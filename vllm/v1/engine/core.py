@@ -140,7 +140,11 @@ _R = TypeVar("_R")  # Return type for collective_rpc
 
 class _AsyncCPUVisionPreEncoder:
     """Background CPU vision pre-encoder so heavy high-res images never block
-    the EngineCore step loop or concurrent text/decode streams."""
+    the EngineCore step loop or concurrent text/decode streams.
+
+    Runs the CPU vision tower in an isolated child subprocess (zero GIL, zero
+    torch.fx / torch.compile collision, dedicated CPU thread pool) whenever
+    supported, with automatic fallback to in-process execution."""
 
     def __init__(self, model_runner: Any, max_cache_items: int = 256) -> None:
         self._runner = model_runner
@@ -148,6 +152,7 @@ class _AsyncCPUVisionPreEncoder:
         self._max_cache_items = max_cache_items
         self._lock = threading.Lock()
         self._cache: OrderedDict[str, Any] = OrderedDict()
+        self._ready_raw: dict[str, tuple[tuple[int, ...], str, bytes]] = {}
         # Attach cache & lock onto model_runner for _execute_mm_encoder lookup.
         model_runner._async_cpu_mm_cache = self._cache
         model_runner._async_cpu_mm_lock = self._lock
@@ -157,14 +162,38 @@ class _AsyncCPUVisionPreEncoder:
         self._inflight: dict[str, Future[None]] = {}
         self._pending_reqs: dict[str, tuple[Request, set[str]]] = {}
         self._ready_reqs: deque[Request] = deque()
-        logger.info(
-            "Enabled async background CPU vision pre-encoder (max_cache_items=%d)",
-            max_cache_items,
-        )
+        self._subproc: Any = None
+        try:
+            from vllm.models.muse_glimmer.common.cpu_vision_worker import (
+                CpuVisionSubprocessClient,
+            )
+
+            self._subproc = CpuVisionSubprocessClient.try_create(self._model)
+        except Exception:
+            logger.exception(
+                "Failed to start isolated CPU vision subprocess; "
+                "falling back to in-process background thread"
+            )
+            self._subproc = None
+        if self._subproc is not None:
+            logger.info(
+                "Enabled async background CPU vision pre-encoder "
+                "(subprocess pid=%d, threads=%d, max_cache_items=%d)",
+                self._subproc.pid,
+                self._subproc.vit_threads,
+                max_cache_items,
+            )
+        else:
+            logger.info(
+                "Enabled async background CPU vision pre-encoder "
+                "(in-process thread, max_cache_items=%d)",
+                max_cache_items,
+            )
 
     def clear_cache(self) -> None:
         with self._lock:
             self._cache.clear()
+            self._ready_raw.clear()
 
     def has_pending(self) -> bool:
         with self._lock:
@@ -173,6 +202,63 @@ class _AsyncCPUVisionPreEncoder:
     def has_ready(self) -> bool:
         with self._lock:
             return bool(self._ready_reqs)
+
+    def _materialize_ready_raw_locked(self) -> None:
+        """Convert wire tuples produced by the subprocess into CPU tensors on
+        the EngineCore main thread (never inside a background thread)."""
+        if not self._ready_raw:
+            return
+        from vllm.models.muse_glimmer.common.cpu_vision_worker import (
+            wire_to_tensor,
+        )
+
+        items = list(self._ready_raw.items())
+        self._ready_raw.clear()
+        for mm_hash, (shape, dtype_name, raw) in items:
+            self._cache[mm_hash] = wire_to_tensor(shape, dtype_name, raw)
+            self._cache.move_to_end(mm_hash)
+            while len(self._cache) > self._max_cache_items:
+                self._cache.popitem(last=False)
+
+    def _prepare_subproc_input(
+        self, modality: str, mm_data: Any
+    ) -> tuple[tuple[int, ...], str, bytes, list[list[int]], int] | None:
+        if self._subproc is None:
+            return None
+        import torch
+        from vllm.models.muse_glimmer.common.cpu_vision_worker import (
+            tensor_to_wire,
+        )
+        from vllm.multimodal.utils import group_and_batch_mm_kwargs
+
+        for _, _, batch_cpu in group_and_batch_mm_kwargs(
+            [(modality, mm_data)],
+            device=torch.device("cpu"),
+            pin_memory=False,
+        ):
+            if "pixel_values" in batch_cpu and "image_grid_thw" in batch_cpu:
+                pv_shape, pv_dtype, pv_raw = tensor_to_wire(
+                    batch_cpu["pixel_values"]
+                )
+                grid_list = batch_cpu["image_grid_thw"].detach().cpu().tolist()
+                return pv_shape, pv_dtype, pv_raw, grid_list, 1
+            if (
+                "pixel_values_videos" in batch_cpu
+                and "video_grid_thw" in batch_cpu
+            ):
+                pv_shape, pv_dtype, pv_raw = tensor_to_wire(
+                    batch_cpu["pixel_values_videos"]
+                )
+                grid_list = batch_cpu["video_grid_thw"].detach().cpu().tolist()
+                return (
+                    pv_shape,
+                    pv_dtype,
+                    pv_raw,
+                    grid_list,
+                    self._subproc.video_pool_factor,
+                )
+            break
+        return None
 
     def maybe_park(self, request: Request, scheduler: Any) -> bool:
         """Park request if it has uncached image/video items; returns True if parked."""
@@ -186,6 +272,7 @@ class _AsyncCPUVisionPreEncoder:
         seen_hashes: set[str] = set()
 
         with self._lock:
+            self._materialize_ready_raw_locked()
             for idx, feat in enumerate(mm_features):
                 modality = getattr(feat, "modality", None)
                 if modality not in ("image", "video"):
@@ -210,21 +297,87 @@ class _AsyncCPUVisionPreEncoder:
             if not uncached:
                 return False
 
+            # Prepare serialized wire inputs on main thread before submitting
+            # so background worker thread executes zero PyTorch ops.
+            to_submit: list[tuple[str, str, Any, Any]] = []
+            for mm_hash, modality, mm_data in uncached:
+                if mm_hash in self._inflight:
+                    continue
+                wire_in = None
+                if self._subproc is not None:
+                    try:
+                        wire_in = self._prepare_subproc_input(modality, mm_data)
+                    except Exception:
+                        logger.exception(
+                            "Failed preparing subprocess vision input for hash=%s",
+                            mm_hash,
+                        )
+                        wire_in = None
+                to_submit.append((mm_hash, modality, mm_data, wire_in))
+
             req_id = request.request_id
             needed = {h for h, _, _ in uncached}
             self._pending_reqs[req_id] = (request, needed)
 
-            for mm_hash, modality, mm_data in uncached:
-                if mm_hash in self._inflight:
-                    continue
-                fut = self._executor.submit(
-                    self._encode_one, mm_hash, modality, mm_data
-                )
+            for mm_hash, modality, mm_data, wire_in in to_submit:
+                if wire_in is not None:
+                    fut = self._executor.submit(
+                        self._encode_one_subproc, mm_hash, wire_in
+                    )
+                else:
+                    fut = self._executor.submit(
+                        self._encode_one_inproc, mm_hash, modality, mm_data
+                    )
                 self._inflight[mm_hash] = fut
 
         return True
 
-    def _encode_one(self, mm_hash: str, modality: str, mm_data: Any) -> None:
+    def _finish_hash_locked(
+        self,
+        mm_hash: str,
+        emb_cpu: Any = None,
+        emb_wire: tuple[tuple[int, ...], str, bytes] | None = None,
+    ) -> None:
+        self._inflight.pop(mm_hash, None)
+        if emb_wire is not None:
+            self._ready_raw[mm_hash] = emb_wire
+        elif emb_cpu is not None:
+            self._cache[mm_hash] = emb_cpu
+            self._cache.move_to_end(mm_hash)
+            while len(self._cache) > self._max_cache_items:
+                self._cache.popitem(last=False)
+        completed_ids: list[str] = []
+        for req_id, (req, needed) in self._pending_reqs.items():
+            needed.discard(mm_hash)
+            if not needed:
+                completed_ids.append(req_id)
+        for req_id in completed_ids:
+            req, _ = self._pending_reqs.pop(req_id)
+            self._ready_reqs.append(req)
+
+    def _encode_one_subproc(
+        self,
+        mm_hash: str,
+        wire_in: tuple[tuple[int, ...], str, bytes, list[list[int]], int],
+    ) -> None:
+        emb_wire: tuple[tuple[int, ...], str, bytes] | None = None
+        try:
+            outs = self._subproc.encode_wire(*wire_in)
+            if outs:
+                emb_wire = outs[0]
+        except Exception:
+            logger.exception(
+                "Async subprocess CPU vision pre-encode failed for hash=%s; "
+                "falling back to inline encoder",
+                mm_hash,
+            )
+        finally:
+            with self._lock:
+                self._finish_hash_locked(mm_hash, emb_wire=emb_wire)
+
+    def _encode_one_inproc(
+        self, mm_hash: str, modality: str, mm_data: Any
+    ) -> None:
         import torch
         from vllm.multimodal.utils import group_and_batch_mm_kwargs
 
@@ -248,24 +401,11 @@ class _AsyncCPUVisionPreEncoder:
             )
         finally:
             with self._lock:
-                self._inflight.pop(mm_hash, None)
-                if emb_cpu is not None:
-                    self._cache[mm_hash] = emb_cpu
-                    self._cache.move_to_end(mm_hash)
-                    while len(self._cache) > self._max_cache_items:
-                        self._cache.popitem(last=False)
-                # Wake any parked requests whose needed hashes are now complete.
-                completed_ids: list[str] = []
-                for req_id, (req, needed) in self._pending_reqs.items():
-                    needed.discard(mm_hash)
-                    if not needed:
-                        completed_ids.append(req_id)
-                for req_id in completed_ids:
-                    req, _ = self._pending_reqs.pop(req_id)
-                    self._ready_reqs.append(req)
+                self._finish_hash_locked(mm_hash, emb_cpu=emb_cpu)
 
     def pop_ready(self) -> list[Request]:
         with self._lock:
+            self._materialize_ready_raw_locked()
             if not self._ready_reqs:
                 return []
             ready = list(self._ready_reqs)
@@ -295,6 +435,9 @@ class _AsyncCPUVisionPreEncoder:
 
     def shutdown(self) -> None:
         self._executor.shutdown(wait=False, cancel_futures=True)
+        if self._subproc is not None:
+            self._subproc.close()
+            self._subproc = None
 
 
 class EngineCore:
