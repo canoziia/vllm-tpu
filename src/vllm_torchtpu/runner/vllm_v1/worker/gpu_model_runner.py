@@ -1082,6 +1082,34 @@ class GPUModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
         if not mm_kwargs:
             return []
 
+        # Pre-encoded CPU vision embeddings (async background ViT on TPU).
+        # Avoids blocking EngineCore / other streams on 15-35s CPU ViT chunks.
+        preencoded_cache = getattr(self, "_async_cpu_mm_cache", None)
+        preencoded_lock = getattr(self, "_async_cpu_mm_lock", None)
+        if preencoded_cache is not None and preencoded_lock is not None:
+            hit_indices: list[int] = []
+            for i, h in enumerate(mm_hashes):
+                with preencoded_lock:
+                    cpu_emb = preencoded_cache.get(h)
+                    if cpu_emb is not None and hasattr(preencoded_cache, "move_to_end"):
+                        preencoded_cache.move_to_end(h)
+                if cpu_emb is not None:
+                    self._cache_encoder_output(
+                        h,
+                        cpu_emb.to(self.device, non_blocking=True),
+                        scheduler_output.free_encoder_mm_hashes,
+                    )
+                    hit_indices.append(i)
+            if hit_indices:
+                hit_set = set(hit_indices)
+                mm_hashes = [h for i, h in enumerate(mm_hashes) if i not in hit_set]
+                mm_kwargs = [k for i, k in enumerate(mm_kwargs) if i not in hit_set]
+                mm_lora_refs = [
+                    r for i, r in enumerate(mm_lora_refs) if i not in hit_set
+                ]
+                if not mm_kwargs:
+                    return []
+
         # `prompt_embeds` is a passthrough modality, the tensor is already in
         # the model embedding space, so no encoder runs. Inject each
         # `prompt_embeds` tensor directly into the encoder cache here so that
