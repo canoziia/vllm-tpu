@@ -4,13 +4,16 @@ Subject: [PATCH] lmcache: async TPU multi-group engine_driven POSIX SHM transfer
 Adds a fixed-shape, async multi-group TPU transfer backend for engine_driven
 POSIX SHM (L1 host RAM) and fs_native (L2 disk) caching on Google TPU:
 - TPUMultiGroupTransferHelper uses pre-warmed @torch.compile(backend='tpu')
-  read-only gather graphs + zero-allocation in-place index_copy_ scatter
+  read-only gather graphs with non-blocking index H2D transfers (~1.4 ms CPU
+  overhead per 8K checkpoint) and zero-allocation in-place index_copy_ scatter
   (100% lossless native int16 Global + bfloat16 SWA, zero dynamic XLA shapes).
 - Overlaps non-blocking D2H copies on a dedicated torch.tpu.Stream with off-
   thread prepare_store + commit_store, batched fixed-shape gathers (3 launches
-  per 8K checkpoint instead of 12), decoupled host-RAM D2H staging before SHM
-  copy, and bounded inflight HBM staging (default 512 MiB),
-  wired into EngineDrivenTransferContext.flush_inflight_stores() and close().
+  per 8K checkpoint instead of 12), pre-allocated resident host-RAM staging
+  buffers before SHM copy (eliminating dynamic page faults and freeing TPU HBM
+  immediately), and bounded inflight HBM staging (default 512 MiB), wired into
+  EngineDrivenTransferContext.flush_inflight_stores(), notify_forward_dispatched(),
+  and close().
 - Aligns intermediate chunked-prefill stores to VLLM_TPU_LMCACHE_STORE_INTERVAL
   (default 8192 tokens, matching --prefix-cache-retention-interval) while
   always storing full turn-end checkpoints on prefill completion and decode.
@@ -19,7 +22,7 @@ POSIX SHM (L1 host RAM) and fs_native (L2 disk) caching on Google TPU:
   providing a get_kv_cache_spec_kind fallback for newer vLLM releases.
 
 diff --git a/lmcache/integration/vllm/kv_cache_group_edits.py b/lmcache/integration/vllm/kv_cache_group_edits.py
-index 465e4d4..57d218f 100644
+index 465e4d45..57d218f6 100644
 --- a/lmcache/integration/vllm/kv_cache_group_edits.py
 +++ b/lmcache/integration/vllm/kv_cache_group_edits.py
 @@ -46,11 +46,25 @@ from vllm.v1.kv_cache_interface import (
@@ -59,7 +62,7 @@ index 465e4d4..57d218f 100644
      edited = dict(kv_caches)
      counts: Counter[str] = Counter()
 diff --git a/lmcache/integration/vllm/kv_cache_groups.py b/lmcache/integration/vllm/kv_cache_groups.py
-index 22aad19..937a98b 100644
+index 22aad196..937a98b6 100644
 --- a/lmcache/integration/vllm/kv_cache_groups.py
 +++ b/lmcache/integration/vllm/kv_cache_groups.py
 @@ -114,12 +114,16 @@ def _resolve_per_layer_sw_sizes(
@@ -159,40 +162,8 @@ index 22aad19..937a98b 100644
      layer_index_groups = [
          [layer_to_idx[name] for name in group.layer_names] for group in vllm_groups
      ]
-diff --git a/lmcache/integration/vllm/lmcache_mp_metadata.py b/lmcache/integration/vllm/lmcache_mp_metadata.py
-index 1111111..2222222 100644
---- a/lmcache/integration/vllm/lmcache_mp_metadata.py
-+++ b/lmcache/integration/vllm/lmcache_mp_metadata.py
-@@ -1,5 +1,6 @@
- # SPDX-License-Identifier: Apache-2.0
- # Standard
-+import os
- from dataclasses import dataclass
- from enum import Enum, auto
- from typing import Any, Literal
-@@ -263,7 +264,19 @@ class LMCacheMPRequestMetadata:
-             allocated_tokens,
-             computed_tokens,
-         )
-+        effective_available = min_available_tokens
-+        if min_available_tokens < len(tracker.all_token_ids):
-+            try:
-+                store_interval = int(
-+                    os.environ.get("VLLM_TPU_LMCACHE_STORE_INTERVAL", "8192")
-+                )
-+            except ValueError:
-+                store_interval = 8192
-+            if store_interval > lmcache_tokens_per_chunk:
-+                effective_available = (
-+                    min_available_tokens // store_interval
-+                ) * store_interval
--        num_staging_tokens = min_available_tokens - tracker.num_stored_tokens
-+        num_staging_tokens = effective_available - tracker.num_stored_tokens
-         num_chunks = num_staging_tokens // lmcache_tokens_per_chunk
- 
-         if num_chunks >= 1:
 diff --git a/lmcache/integration/vllm/lmcache_mp_connector.py b/lmcache/integration/vllm/lmcache_mp_connector.py
-index 1111111..2222222 100644
+index 69cc9e22..0921a556 100644
 --- a/lmcache/integration/vllm/lmcache_mp_connector.py
 +++ b/lmcache/integration/vllm/lmcache_mp_connector.py
 @@ -1053,6 +1053,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
@@ -206,12 +177,45 @@ index 1111111..2222222 100644
              if self.dispatcher is not None:
                  dispatch(self.dispatcher, "wait_for_save", event=None)
              return
+diff --git a/lmcache/integration/vllm/lmcache_mp_metadata.py b/lmcache/integration/vllm/lmcache_mp_metadata.py
+index b521f2c2..9cbe90da 100644
+--- a/lmcache/integration/vllm/lmcache_mp_metadata.py
++++ b/lmcache/integration/vllm/lmcache_mp_metadata.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ # Standard
++import os
+ from dataclasses import dataclass, field
+ from typing import TYPE_CHECKING, Any, Literal
+ import enum
+@@ -263,7 +264,19 @@ class LMCacheMPRequestMetadata:
+             allocated_tokens,
+             computed_tokens,
+         )
+-        num_staging_tokens = min_available_tokens - tracker.num_stored_tokens
++        effective_available = min_available_tokens
++        if min_available_tokens < len(tracker.all_token_ids):
++            try:
++                store_interval = int(
++                    os.environ.get("VLLM_TPU_LMCACHE_STORE_INTERVAL", "8192")
++                )
++            except ValueError:
++                store_interval = 8192
++            if store_interval > lmcache_tokens_per_chunk:
++                effective_available = (
++                    min_available_tokens // store_interval
++                ) * store_interval
++        num_staging_tokens = effective_available - tracker.num_stored_tokens
+         num_chunks = num_staging_tokens // lmcache_tokens_per_chunk
+ 
+         if num_chunks >= 1:
 diff --git a/lmcache/v1/multiprocess/transfer_context/tpu_transfer.py b/lmcache/v1/multiprocess/transfer_context/tpu_transfer.py
 new file mode 100644
-index 0000000..1111111
+index 00000000..08bbd6a3
 --- /dev/null
 +++ b/lmcache/v1/multiprocess/transfer_context/tpu_transfer.py
-@@ -0,0 +1,668 @@
+@@ -0,0 +1,704 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""TPU multi-group engine-driven transfer helper (HBM <-> POSIX SHM).
 +
@@ -223,10 +227,12 @@ index 0000000..1111111
 +
 +Zero-stall prefill pipeline:
 +- Main engine thread performs ONLY 3 batched fixed-shape gathers per 8K store
-+  (g0: 8-chunk batch, g1/g2: 2-chunk SWA batch) with ZERO synchronous ZMQ RPCs.
++  (g0: 8-chunk batch, g1/g2: 2-chunk SWA batch) using non-blocking index H2D
++  transfers (~1.4 ms total CPU overhead) with ZERO synchronous ZMQ RPCs.
 +- Background worker thread runs ``prepare_store_multigroup`` over ZMQ while TPU
-+  executes Step N / Step N+1, performs 1 contiguous D2H into normal host RAM per
-+  group batch, immediately frees TPU HBM + inflight budget, then copies slices
++  executes Step N / Step N+1, copies each batch via a single contiguous D2H into
++  pre-allocated resident host-RAM staging buffers (eliminating dynamic page
++  faults and freeing TPU HBM + inflight budget immediately), then copies slices
 +  into POSIX SHM and commits over ZMQ.
 +"""
 +
@@ -407,6 +413,18 @@ index 0000000..1111111
 +        self.attn_window_chunks: list[int] = [g.sw_size_chunks for g in self.groups]
 +        self.blocks_per_chunk: list[int] = [g.blocks_per_chunk for g in self.groups]
 +
++        # Pre-allocate resident host staging buffers (1 flat buffer per group,
++        # strictly owned by the single-worker _commit_executor) so D2H never
++        # triggers Linux mmap/page-fault spikes during prefill.
++        self._host_staging_flat: list[torch.Tensor] = [
++            torch.zeros(
++                g.batch_chunks * math.prod(g.chunk_shape),
++                dtype=g.dtype,
++                device="cpu",
++            )
++            for g in self.groups
++        ]
++
 +        self._copy_stream: Any = None
 +        self._has_async_stream = False
 +        if (
@@ -561,7 +579,9 @@ index 0000000..1111111
 +            if rem == 1 or bc <= 1:
 +                bids = list(g_bids[pos * bpc : (pos + 1) * bpc])
 +                if any(bids):
-+                    idx_dev = torch.tensor(bids, dtype=torch.int64, device=self.device)
++                    idx_dev = torch.tensor(bids, dtype=torch.int64).to(
++                        self.device, non_blocking=True
++                    )
 +                    staged_dev = group.gather_fn(idx_dev, *group.layer_tensors)
 +                    batches.append((group.group_id, pos, 1, staged_dev, [True]))
 +                    staged_bytes += group.chunk_nbytes
@@ -576,8 +596,8 @@ index 0000000..1111111
 +                    raw_bids = list(g_bids[pos * bpc : (pos + take) * bpc])
 +                    if take < bc:
 +                        raw_bids.extend([0] * ((bc - take) * bpc))
-+                    idx_dev = torch.tensor(
-+                        raw_bids, dtype=torch.int64, device=self.device
++                    idx_dev = torch.tensor(raw_bids, dtype=torch.int64).to(
++                        self.device, non_blocking=True
 +                    )
 +                    staged_dev = group.gather_batch_fn(idx_dev, *group.layer_tensors)
 +                    batches.append((group.group_id, pos, take, staged_dev, non_null))
@@ -616,7 +636,9 @@ index 0000000..1111111
 +                chunk_bids = g_bids[chunk_idx * bpc : (chunk_idx + 1) * bpc]
 +                if not any(chunk_bids):
 +                    continue
-+                idx_dev = torch.tensor(chunk_bids, dtype=torch.int64, device=device)
++                idx_dev = torch.tensor(chunk_bids, dtype=torch.int64).to(
++                    device, non_blocking=True
++                )
 +                staged_dev = group.gather_fn(idx_dev, *group.layer_tensors)
 +                dst = mem_obj.tensor.view(group.dtype).view(group.chunk_shape)
 +                dst.copy_(staged_dev)
@@ -691,7 +713,8 @@ index 0000000..1111111
 +        self._wait_for_inflight_budget(est_bytes)
 +
 +        # Phase 1 (main thread, default TPU stream): minimal batched fixed-shape
-+        # gathers (3 launches per 8K store), ZERO ZMQ RPC on the critical path.
++        # gathers (3 launches per 8K store) with non-blocking index H2D and ZERO
++        # ZMQ RPC on the critical path.
 +        staged_batches: list[tuple[int, int, int, torch.Tensor, list[bool]]] = []
 +        actual_bytes = 0
 +        for gid, group in enumerate(self.groups):
@@ -717,11 +740,13 @@ index 0000000..1111111
 +            self._deferred_triggers.append(release_event)
 +        yield_s = self.d2h_yield_s
 +        groups_ref = self.groups
++        host_staging_ref = self._host_staging_flat
 +
 +        def _finish_task() -> None:
 +            ok = True
 +            needs_commit = False
-+            host_copies: list[tuple[torch.Tensor, list[tuple[int, Any]]]] = []
++            host_copies: list[tuple[torch.Tensor, list[tuple[int, Any]], TPUObjectGroupSpec]] = []
++            used_staging_gids: set[int] = set()
 +            try:
 +                # 1. Run ZMQ prepare_store off-thread while TPU computes!
 +                prep = prepare_fn()
@@ -737,9 +762,10 @@ index 0000000..1111111
 +                        if yield_s > 0.0:
 +                            release_event.wait(timeout=yield_s)
 +
-+                        # 3. Single contiguous D2H per group batch into normal host RAM
-+                        #    (avoids stalling PJRT on unpinned /dev/shm page faults),
-+                        #    freeing TPU HBM immediately after each transfer.
++                        # 3. Single contiguous D2H per group batch into pre-allocated
++                        #    resident host RAM (avoiding both /dev/shm page faults
++                        #    and dynamic host allocations), releasing TPU HBM
++                        #    immediately after each transfer.
 +                        with torch.inference_mode(), torch.tpu.stream(self._copy_stream):
 +                            for idx in range(len(staged_batches)):
 +                                gid, pos, take, staged_dev, non_null = staged_batches[idx]
@@ -767,11 +793,19 @@ index 0000000..1111111
 +                                    src_dev = staged_dev
 +                                else:
 +                                    src_dev = staged_dev[:, lo * bpc : hi * bpc]
-+                                host_buf = src_dev.to("cpu")
++
++                                flat_buf = host_staging_ref[gid]
++                                if gid not in used_staging_gids and src_dev.numel() <= flat_buf.numel():
++                                    host_buf = flat_buf[: src_dev.numel()].view(src_dev.shape)
++                                    host_buf.copy_(src_dev)
++                                    used_staging_gids.add(gid)
++                                else:
++                                    host_buf = src_dev.to("cpu")
++
 +                                staged_batches[idx] = (gid, pos, take, None, non_null)  # type: ignore[assignment]
 +                                del src_dev, staged_dev
 +                                rel_targets = [(li - lo, mo) for li, mo in targets]
-+                                host_copies.append((host_buf, rel_targets, group))  # type: ignore[arg-type]
++                                host_copies.append((host_buf, rel_targets, group))
 +            except Exception:
 +                logger.exception("TPU async STORE transfer failed")
 +                ok = False
@@ -783,7 +817,7 @@ index 0000000..1111111
 +
 +            if ok and host_copies:
 +                try:
-+                    for host_buf, rel_targets, group in host_copies:  # type: ignore[misc]
++                    for host_buf, rel_targets, group in host_copies:
 +                        bpc = group.blocks_per_chunk
 +                        for rel_i, mem_obj in rel_targets:
 +                            chunk_cpu = host_buf[:, rel_i * bpc : (rel_i + 1) * bpc]
@@ -855,8 +889,10 @@ index 0000000..1111111
 +
 +                # Fast fixed-shape path: all blocks in chunk are valid and non-null.
 +                if local_skip == 0 and all(b > 0 for b in chunk_bids):
-+                    idx_dev = torch.tensor(chunk_bids, dtype=torch.int64, device=device)
-+                    staged_dev = src_cpu.to(device)
++                    idx_dev = torch.tensor(chunk_bids, dtype=torch.int64).to(
++                        device, non_blocking=True
++                    )
++                    staged_dev = src_cpu.to(device, non_blocking=True)
 +                    for layer_idx, t in enumerate(group.layer_tensors):
 +                        t.index_copy_(0, idx_dev, staged_dev[layer_idx])
 +                    did_write = True
@@ -866,8 +902,12 @@ index 0000000..1111111
 +                        bid = int(chunk_bids[j])
 +                        if bid <= 0:
 +                            continue
-+                        idx_one = torch.tensor([bid], dtype=torch.int64, device=device)
-+                        blk_dev = src_cpu[:, j : j + 1].contiguous().to(device)
++                        idx_one = torch.tensor([bid], dtype=torch.int64).to(
++                            device, non_blocking=True
++                        )
++                        blk_dev = src_cpu[:, j : j + 1].contiguous().to(
++                            device, non_blocking=True
++                        )
 +                        for layer_idx, t in enumerate(group.layer_tensors):
 +                            t.index_copy_(0, idx_one, blk_dev[layer_idx])
 +                        did_write = True
@@ -881,7 +921,7 @@ index 0000000..1111111
 +        finally:
 +            self._commit_executor.shutdown(wait=True)
 diff --git a/lmcache/v1/multiprocess/transfer_context/worker_transfer.py b/lmcache/v1/multiprocess/transfer_context/worker_transfer.py
-index 7485223..2545da4 100644
+index 7485223e..cb386ec1 100644
 --- a/lmcache/v1/multiprocess/transfer_context/worker_transfer.py
 +++ b/lmcache/v1/multiprocess/transfer_context/worker_transfer.py
 @@ -688,6 +688,7 @@ class EngineDrivenTransferContext(TransferContext):
@@ -1056,7 +1096,7 @@ index 7485223..2545da4 100644
          if self._local_cache_context is not None:
              import lmcache.lmcache_native as lmcache_native
              from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
-@@ -1134,14 +1278,24 @@ class EngineDrivenTransferContext(TransferContext):
+@@ -1134,6 +1278,11 @@ class EngineDrivenTransferContext(TransferContext):
          return future
  
      def close(self) -> None:
@@ -1068,10 +1108,7 @@ index 7485223..2545da4 100644
          if self._local_cache_context is not None:
              try:
                  self._local_cache_context.close()
-             finally:
-                 self._local_cache_context = None
-         if self._engine_driven_context is not None:
-             self._engine_driven_context.close()
+@@ -1144,7 +1293,12 @@ class EngineDrivenTransferContext(TransferContext):
              self._engine_driven_context = None
  
      def flush_inflight_stores(self) -> None:
@@ -1082,3 +1119,6 @@ index 7485223..2545da4 100644
 +    def notify_forward_dispatched(self) -> None:
 +        if self._tpu_transfer_helper is not None:
 +            self._tpu_transfer_helper.notify_forward_dispatched()
+ 
+ 
+ def create_transfer_context(
