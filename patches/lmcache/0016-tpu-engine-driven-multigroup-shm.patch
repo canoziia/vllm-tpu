@@ -215,7 +215,7 @@ new file mode 100644
 index 00000000..08bbd6a3
 --- /dev/null
 +++ b/lmcache/v1/multiprocess/transfer_context/tpu_transfer.py
-@@ -0,0 +1,804 @@
+@@ -0,0 +1,865 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""TPU multi-group engine-driven transfer helper (HBM <-> POSIX SHM).
 +
@@ -263,11 +263,11 @@ index 00000000..08bbd6a3
 +
 +
 +def _parse_max_inflight_bytes() -> int:
-+    raw = os.environ.get("VLLM_TPU_LMCACHE_MAX_INFLIGHT_MB", "256").strip()
++    raw = os.environ.get("VLLM_TPU_LMCACHE_MAX_INFLIGHT_MB", "200").strip()
 +    try:
 +        mb = max(64, int(raw))
 +    except ValueError:
-+        mb = 256
++        mb = 200
 +    return mb * 1024 * 1024
 +
 +
@@ -387,7 +387,7 @@ index 00000000..08bbd6a3
 +            bpc = lmcache_chunk_size // tpb
 +            sw_tokens = int(info.sw_size_tokens)
 +            sw_chunks = math.ceil(sw_tokens / lmcache_chunk_size) if sw_tokens > 0 else -1
-+            batch_chunks = sw_chunks if sw_chunks > 0 else full_batch_chunks
++            batch_chunks = min(sw_chunks, 4) if sw_chunks > 0 else full_batch_chunks
 +            chunk_shape = (len(tensors), bpc, *tail_shape)
 +            dtype_str = str(dtype).split(".")[-1]
 +            elem_size = torch.empty((), dtype=dtype).element_size()
@@ -747,6 +747,67 @@ index 00000000..08bbd6a3
 +                    0 if rem == 0 else (1 if rem == 1 else group.batch_chunks)
 +                )
 +                est_bytes += alloc_c * group.chunk_nbytes
++
++        if est_bytes > self.max_inflight_bytes:
++            # Giant catch-up store (e.g. 100K+ tokens in a single save): drain
++            # inflight stores and stream tile-by-tile so TPU HBM never spikes
++            # above one single gather tile (<= ~156 MiB).
++            self.flush_inflight_stores()
++            prep = prepare_fn()
++            if prep is None:
++                commit_fn(False, False)
++                return
++            group_objs, srv_num_chunks, has_any = prep
++            if not has_any or srv_num_chunks == 0:
++                commit_fn(True, False)
++                return
++            ok = True
++            try:
++                for gid, group in enumerate(self.groups):
++                    mem_objs = group_objs[gid]
++                    g_bids = block_ids[gid]
++                    bpc = group.blocks_per_chunk
++                    bc = group.batch_chunks
++                    start_c, end_c = group_ranges[gid]
++                    end_c = min(end_c, srv_num_chunks, len(mem_objs))
++                    pos = start_c
++                    while pos < end_c:
++                        take = min(end_c - pos, bc)
++                        targets = [
++                            (li, mem_objs[pos + li])
++                            for li in range(take)
++                            if mem_objs[pos + li] is not None
++                            and any(g_bids[(pos + li) * bpc : (pos + li + 1) * bpc])
++                        ]
++                        if targets:
++                            if take == 1 or bc <= 1:
++                                raw_bids = list(g_bids[pos * bpc : (pos + 1) * bpc])
++                                idx_dev = torch.tensor(raw_bids, dtype=torch.int64).to(
++                                    device, non_blocking=True
++                                )
++                                staged_dev = group.gather_fn(idx_dev, *group.layer_tensors)
++                            else:
++                                raw_bids = list(g_bids[pos * bpc : (pos + take) * bpc])
++                                if take < bc:
++                                    raw_bids.extend([0] * ((bc - take) * bpc))
++                                idx_dev = torch.tensor(raw_bids, dtype=torch.int64).to(
++                                    device, non_blocking=True
++                                )
++                                staged_dev = group.gather_batch_fn(idx_dev, *group.layer_tensors)
++                            host_buf = staged_dev.to("cpu")
++                            del staged_dev, idx_dev
++                            self._sync_device(device)
++                            for li, mem_obj in targets:
++                                chunk_cpu = host_buf[:, li * bpc : (li + 1) * bpc]
++                                dst = mem_obj.tensor.view(group.dtype).view(group.chunk_shape)
++                                dst.copy_(chunk_cpu)
++                            del host_buf
++                        pos += take
++            except Exception:
++                logger.exception("TPU streamed giant multi-group STORE failed")
++                ok = False
++            commit_fn(ok, True)
++            return
 +
 +        self._wait_for_inflight_budget(est_bytes)
 +
