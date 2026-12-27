@@ -263,11 +263,11 @@ index 00000000..08bbd6a3
 +
 +
 +def _parse_max_inflight_bytes() -> int:
-+    raw = os.environ.get("VLLM_TPU_LMCACHE_MAX_INFLIGHT_MB", "200").strip()
++    raw = os.environ.get("VLLM_TPU_LMCACHE_MAX_INFLIGHT_MB", "160").strip()
 +    try:
 +        mb = max(64, int(raw))
 +    except ValueError:
-+        mb = 200
++        mb = 160
 +    return mb * 1024 * 1024
 +
 +
