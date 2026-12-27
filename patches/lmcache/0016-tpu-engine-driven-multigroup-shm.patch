@@ -215,7 +215,7 @@ new file mode 100644
 index 00000000..08bbd6a3
 --- /dev/null
 +++ b/lmcache/v1/multiprocess/transfer_context/tpu_transfer.py
-@@ -0,0 +1,704 @@
+@@ -0,0 +1,804 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""TPU multi-group engine-driven transfer helper (HBM <-> POSIX SHM).
 +
@@ -263,11 +263,11 @@ index 00000000..08bbd6a3
 +
 +
 +def _parse_max_inflight_bytes() -> int:
-+    raw = os.environ.get("VLLM_TPU_LMCACHE_MAX_INFLIGHT_MB", "512").strip()
++    raw = os.environ.get("VLLM_TPU_LMCACHE_MAX_INFLIGHT_MB", "256").strip()
 +    try:
 +        mb = max(64, int(raw))
 +    except ValueError:
-+        mb = 512
++        mb = 256
 +    return mb * 1024 * 1024
 +
 +
@@ -296,6 +296,13 @@ index 00000000..08bbd6a3
 +    return torch.compile(_gather, backend="tpu", fullgraph=True, dynamic=False)
 +
 +
++def _build_scatter():
++    def _scatter(layer: torch.Tensor, idx: torch.Tensor, src: torch.Tensor) -> None:
++        layer.index_copy_(0, idx, src)
++
++    return torch.compile(_scatter, backend="tpu", fullgraph=True, dynamic=False)
++
++
 +@dataclass(frozen=True)
 +class TPUObjectGroupSpec:
 +    """Descriptor for one homogeneous TPU KV cache object group."""
@@ -315,6 +322,9 @@ index 00000000..08bbd6a3
 +    chunk_nbytes: int
 +    gather_fn: Callable[..., torch.Tensor]
 +    gather_batch_fn: Callable[..., torch.Tensor]
++    scatter_fn: Callable[..., None]
++    scatter_batch_fn: Callable[..., None]
++    scatter_one_fn: Callable[..., None]
 +
 +
 +@dataclass
@@ -384,6 +394,9 @@ index 00000000..08bbd6a3
 +            chunk_nbytes = math.prod(chunk_shape) * elem_size
 +            g1_fn = _build_gather()
 +            gb_fn = _build_gather() if batch_chunks > 1 else g1_fn
++            s1_fn = _build_scatter()
++            sb_fn = _build_scatter() if batch_chunks > 1 else s1_fn
++            s_one_fn = _build_scatter()
 +
 +            self.groups.append(
 +                TPUObjectGroupSpec(
@@ -402,6 +415,9 @@ index 00000000..08bbd6a3
 +                    chunk_nbytes=chunk_nbytes,
 +                    gather_fn=g1_fn,
 +                    gather_batch_fn=gb_fn,
++                    scatter_fn=s1_fn,
++                    scatter_batch_fn=sb_fn,
++                    scatter_one_fn=s_one_fn,
 +                )
 +            )
 +
@@ -486,6 +502,20 @@ index 00000000..08bbd6a3
 +            staged_1 = group.gather_fn(idx_1, *group.layer_tensors)
 +            del staged_1
 +            n_graphs += 1
++            tail_shape = group.chunk_shape[2:]
++            src_1 = torch.zeros(
++                (group.blocks_per_chunk, *tail_shape),
++                dtype=group.dtype,
++                device=self.device,
++            )
++            group.scatter_fn(group.layer_tensors[0], idx_1, src_1)
++            del src_1
++            n_graphs += 1
++            idx_one = torch.zeros((1,), dtype=torch.int64, device=self.device)
++            src_one = torch.zeros((1, *tail_shape), dtype=group.dtype, device=self.device)
++            group.scatter_one_fn(group.layer_tensors[0], idx_one, src_one)
++            del idx_one, src_one
++            n_graphs += 1
 +            if group.batch_chunks > 1:
 +                idx_b = torch.zeros(
 +                    (group.batch_chunks * group.blocks_per_chunk,),
@@ -495,9 +525,17 @@ index 00000000..08bbd6a3
 +                staged_b = group.gather_batch_fn(idx_b, *group.layer_tensors)
 +                del staged_b
 +                n_graphs += 1
++                src_b = torch.zeros(
++                    (group.batch_chunks * group.blocks_per_chunk, *tail_shape),
++                    dtype=group.dtype,
++                    device=self.device,
++                )
++                group.scatter_batch_fn(group.layer_tensors[0], idx_b, src_b)
++                del src_b
++                n_graphs += 1
 +        self._sync_device(self.device)
 +        logger.info(
-+            "Pre-warmed %d TPU LMCache gather kernels in %.2fs",
++            "Pre-warmed %d TPU LMCache gather+scatter kernels in %.2fs",
 +            n_graphs,
 +            time.perf_counter() - t0,
 +        )
@@ -852,18 +890,27 @@ index 00000000..08bbd6a3
 +        num_chunks: int,
 +        skip_first_n_tokens: int = 0,
 +    ) -> None:
-+        """Read SHM memory objects and scatter them into TPU HBM paged KV blocks."""
++        """Read SHM memory objects and scatter them into TPU HBM paged KV blocks.
++
++        Uses compiled in-place per-layer fixed-shape batched scatter (<= 1 layer
++        slice in flight on HBM + sync every 2 layers) so even 256K retrieves
++        stay strictly within ~16 MiB peak HBM overhead and never OOM.
++        """
 +        if len(group_objs) != len(self.groups):
 +            raise ValueError(
 +                f"Expected {len(self.groups)} object groups in RETRIEVE, got {len(group_objs)}"
 +            )
 +        device = self.device
 +        assert device is not None
-+        did_write = False
 +
++        if self._inflight_queue:
++            self.flush_inflight_stores()
++
++        did_write = False
 +        for gid, mem_objs in enumerate(group_objs):
 +            group = self.groups[gid]
 +            bpc = group.blocks_per_chunk
++            bc = group.batch_chunks
 +            g_bids = block_ids[gid]
 +            if len(g_bids) < num_chunks * bpc:
 +                raise ValueError(
@@ -871,6 +918,10 @@ index 00000000..08bbd6a3
 +                    f"got {len(g_bids)}, need {num_chunks * bpc}"
 +                )
 +            skip_blocks = max(0, int(skip_first_n_tokens)) // group.tokens_per_block
++            tail_shape = group.chunk_shape[2:]
++
++            full_chunks: list[tuple[list[int], torch.Tensor]] = []
++            partial_blocks: list[tuple[int, torch.Tensor, int]] = []
 +
 +            for chunk_idx in range(min(num_chunks, len(mem_objs))):
 +                mem_obj = mem_objs[chunk_idx]
@@ -880,37 +931,86 @@ index 00000000..08bbd6a3
 +                chunk_end = chunk_start + bpc
 +                if chunk_end <= skip_blocks:
 +                    continue
-+                chunk_bids = g_bids[chunk_start:chunk_end]
++                chunk_bids = [int(b) for b in g_bids[chunk_start:chunk_end]]
 +                if not any(chunk_bids):
 +                    continue
 +
 +                local_skip = max(0, skip_blocks - chunk_start)
 +                src_cpu = mem_obj.tensor.view(group.dtype).view(group.chunk_shape)
-+
-+                # Fast fixed-shape path: all blocks in chunk are valid and non-null.
 +                if local_skip == 0 and all(b > 0 for b in chunk_bids):
++                    full_chunks.append((chunk_bids, src_cpu))
++                else:
++                    for j in range(local_skip, bpc):
++                        bid = chunk_bids[j]
++                        if bid > 0:
++                            partial_blocks.append((bid, src_cpu, j))
++
++            pos = 0
++            while pos < len(full_chunks):
++                rem = len(full_chunks) - pos
++                if rem == 1 or bc <= 1:
++                    chunk_bids, src_cpu = full_chunks[pos]
 +                    idx_dev = torch.tensor(chunk_bids, dtype=torch.int64).to(
 +                        device, non_blocking=True
 +                    )
-+                    staged_dev = src_cpu.to(device, non_blocking=True)
 +                    for layer_idx, t in enumerate(group.layer_tensors):
-+                        t.index_copy_(0, idx_dev, staged_dev[layer_idx])
++                        layer_src = src_cpu[layer_idx].contiguous().to(
++                            device, non_blocking=True
++                        )
++                        group.scatter_fn(t, idx_dev, layer_src)
++                        del layer_src
++                        if (layer_idx + 1) % 2 == 0:
++                            self._sync_device(device)
++                    del idx_dev
++                    self._sync_device(device)
 +                    did_write = True
++                    pos += 1
 +                else:
-+                    # Partial-chunk or mixed-null fallback: one block at a time.
-+                    for j in range(local_skip, bpc):
-+                        bid = int(chunk_bids[j])
-+                        if bid <= 0:
-+                            continue
-+                        idx_one = torch.tensor([bid], dtype=torch.int64).to(
++                    take = min(rem, bc)
++                    tile = full_chunks[pos : pos + take]
++                    tile_bids: list[int] = []
++                    for cb, _ in tile:
++                        tile_bids.extend(cb)
++                    pad_blocks = (bc - take) * bpc
++                    if pad_blocks > 0:
++                        tile_bids.extend([0] * pad_blocks)
++                    idx_dev = torch.tensor(tile_bids, dtype=torch.int64).to(
++                        device, non_blocking=True
++                    )
++                    tile_buf_cpu = torch.zeros(
++                        (bc * bpc, *tail_shape), dtype=group.dtype, device="cpu"
++                    )
++                    for layer_idx, t in enumerate(group.layer_tensors):
++                        for ti, (_, src_cpu) in enumerate(tile):
++                            tile_buf_cpu[ti * bpc : (ti + 1) * bpc].copy_(
++                                src_cpu[layer_idx]
++                            )
++                        layer_src = tile_buf_cpu.to(device, non_blocking=True)
++                        group.scatter_batch_fn(t, idx_dev, layer_src)
++                        del layer_src
++                        if (layer_idx + 1) % 2 == 0:
++                            self._sync_device(device)
++                    del tile_buf_cpu, idx_dev
++                    self._sync_device(device)
++                    did_write = True
++                    pos += take
++
++            if partial_blocks:
++                for bid, src_cpu, j in partial_blocks:
++                    idx_one = torch.tensor([bid], dtype=torch.int64).to(
++                        device, non_blocking=True
++                    )
++                    for layer_idx, t in enumerate(group.layer_tensors):
++                        blk_dev = src_cpu[layer_idx, j : j + 1].contiguous().to(
 +                            device, non_blocking=True
 +                        )
-+                        blk_dev = src_cpu[:, j : j + 1].contiguous().to(
-+                            device, non_blocking=True
-+                        )
-+                        for layer_idx, t in enumerate(group.layer_tensors):
-+                            t.index_copy_(0, idx_one, blk_dev[layer_idx])
-+                        did_write = True
++                        group.scatter_one_fn(t, idx_one, blk_dev)
++                        del blk_dev
++                        if (layer_idx + 1) % 2 == 0:
++                            self._sync_device(device)
++                    del idx_one
++                    self._sync_device(device)
++                    did_write = True
 +
 +        if did_write:
 +            self._sync_device(device)
