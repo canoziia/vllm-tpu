@@ -31,12 +31,13 @@ NUM_SPEC_TOKENS="${NUM_SPEC_TOKENS:-31}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-128}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.85}"
-# Static KV budget in bytes (mirrors vllm-sm80's --kv-cache-memory). Pins ~2.15M
-# Global INT4 tokens (>4x 512K) + 600 SWA blocks (4.32 GiB supporting 35
-# simultaneous full-window long contexts), skips profile_run, keeps XLA compile
-# cache stable across restarts, and holds <=28.8 / 31.24 GiB HBM at steady-state
-# (~2.45 GiB permanent HBM headroom for 4096-token prefills + LMCache).
-KV_CACHE_MEMORY_BYTES="${KV_CACHE_MEMORY_BYTES:-12240656794}"
+# Static KV budget in bytes (mirrors vllm-sm80's --kv-cache-memory). Pins exact
+# group_num_blocks=[19165, 600] (2,453,120 Global INT4 tokens = 4.68x 512K +
+# 600 SWA blocks = 4.32 GiB supporting 35 simultaneous full-window long contexts),
+# skips profile_run, keeps XLA compile cache stable across restarts, and holds
+# <=29.79 / 31.24 GiB HBM at idle/steady-state. Set to "" to fall back to
+# GPU_MEMORY_UTILIZATION.
+KV_CACHE_MEMORY_BYTES="${KV_CACHE_MEMORY_BYTES:-13314398618}"
 STRUCTURED_OUTPUTS_CONFIG="${STRUCTURED_OUTPUTS_CONFIG:-{\"backend\":\"auto\",\"disable_any_whitespace\":false}}"
 LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY:-0}"
 SSE_KEEP_ALIVE_INTERVAL="${VLLM_SSE_KEEP_ALIVE_INTERVAL:-15}"
