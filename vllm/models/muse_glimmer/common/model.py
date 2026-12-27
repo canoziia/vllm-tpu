@@ -1476,7 +1476,7 @@ class MuseGlimmerVisionEncoder(nn.Module):
         orig_patches = int(pixel_values.shape[0])
         run_vision_on_cpu = (
             self._cpu_offloaded
-            and device.type == "tpu"
+            and device.type in ("tpu", "cpu")
             and os.environ.get("VLLM_TPU_VISION_ON_CPU", "1") == "1"
         )
         if run_vision_on_cpu:
@@ -2761,7 +2761,7 @@ class MuseGlimmerForCausalLM(
         )
         run_vision_on_cpu = (
             self._vision_cpu_offloaded
-            and dev.type == "tpu"
+            and dev.type in ("tpu", "cpu")
             and os.environ.get("VLLM_TPU_VISION_ON_CPU", "1") == "1"
         )
         use_tpu_buckets = dev.type == "tpu" and not run_vision_on_cpu
@@ -2796,7 +2796,10 @@ class MuseGlimmerForCausalLM(
                     torch.set_num_threads(prev_threads)
             merge_length = (self.vision_encoder.merge_size * pool_factor) ** 2
             split_sizes = (grid_thw.prod(-1) // merge_length).tolist()
-            return tuple(t.to(dev) for t in features.split(split_sizes))
+            return tuple(
+                t.contiguous() if dev.type == "cpu" else t.to(dev)
+                for t in features.split(split_sizes)
+            )
         orig_feat_rows = int(features.shape[0])
         if use_tpu_buckets:
             feat_buckets = (64, 256, 576, 1024, 2048)

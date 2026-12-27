@@ -6,9 +6,9 @@ import queue
 import signal
 import threading
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Generator, Sequence, Sized
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from enum import IntEnum
@@ -138,6 +138,165 @@ HANDSHAKE_TIMEOUT_MINS = 5
 _R = TypeVar("_R")  # Return type for collective_rpc
 
 
+class _AsyncCPUVisionPreEncoder:
+    """Background CPU vision pre-encoder so heavy high-res images never block
+    the EngineCore step loop or concurrent text/decode streams."""
+
+    def __init__(self, model_runner: Any, max_cache_items: int = 256) -> None:
+        self._runner = model_runner
+        self._model = model_runner.model
+        self._max_cache_items = max_cache_items
+        self._lock = threading.Lock()
+        self._cache: OrderedDict[str, Any] = OrderedDict()
+        # Attach cache & lock onto model_runner for _execute_mm_encoder lookup.
+        model_runner._async_cpu_mm_cache = self._cache
+        model_runner._async_cpu_mm_lock = self._lock
+        self._executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="tpu_cpu_vision"
+        )
+        self._inflight: dict[str, Future[None]] = {}
+        self._pending_reqs: dict[str, tuple[Request, set[str]]] = {}
+        self._ready_reqs: deque[Request] = deque()
+        logger.info(
+            "Enabled async background CPU vision pre-encoder (max_cache_items=%d)",
+            max_cache_items,
+        )
+
+    def clear_cache(self) -> None:
+        with self._lock:
+            self._cache.clear()
+
+    def has_pending(self) -> bool:
+        with self._lock:
+            return bool(self._pending_reqs or self._ready_reqs)
+
+    def has_ready(self) -> bool:
+        with self._lock:
+            return bool(self._ready_reqs)
+
+    def maybe_park(self, request: Request, scheduler: Any) -> bool:
+        """Park request if it has uncached image/video items; returns True if parked."""
+        mm_features = getattr(request, "mm_features", None)
+        if not mm_features or request.abort_immediately:
+            return False
+
+        enc_mgr = getattr(scheduler, "encoder_cache_manager", None)
+        runner_enc_cache = getattr(self._runner, "encoder_cache", {})
+        uncached: list[tuple[str, str, Any]] = []
+        seen_hashes: set[str] = set()
+
+        with self._lock:
+            for idx, feat in enumerate(mm_features):
+                modality = getattr(feat, "modality", None)
+                if modality not in ("image", "video"):
+                    continue
+                mm_hash = getattr(feat, "identifier", None)
+                mm_data = getattr(feat, "data", None)
+                if not mm_hash or mm_data is None or mm_hash in seen_hashes:
+                    continue
+                if mm_hash in self._cache or mm_hash in runner_enc_cache:
+                    if mm_hash in self._cache:
+                        self._cache.move_to_end(mm_hash)
+                    continue
+                if enc_mgr is not None:
+                    try:
+                        if enc_mgr.has_cache(request, idx):
+                            continue
+                    except Exception:
+                        pass
+                seen_hashes.add(mm_hash)
+                uncached.append((mm_hash, modality, mm_data))
+
+            if not uncached:
+                return False
+
+            req_id = request.request_id
+            needed = {h for h, _, _ in uncached}
+            self._pending_reqs[req_id] = (request, needed)
+
+            for mm_hash, modality, mm_data in uncached:
+                if mm_hash in self._inflight:
+                    continue
+                fut = self._executor.submit(
+                    self._encode_one, mm_hash, modality, mm_data
+                )
+                self._inflight[mm_hash] = fut
+
+        return True
+
+    def _encode_one(self, mm_hash: str, modality: str, mm_data: Any) -> None:
+        import torch
+        from vllm.multimodal.utils import group_and_batch_mm_kwargs
+
+        emb_cpu = None
+        try:
+            with torch.inference_mode():
+                for _, _, batch_cpu in group_and_batch_mm_kwargs(
+                    [(modality, mm_data)],
+                    device=torch.device("cpu"),
+                    pin_memory=False,
+                ):
+                    outputs = self._model.embed_multimodal(**batch_cpu)
+                    if outputs:
+                        emb_cpu = outputs[0].contiguous()
+                    break
+        except Exception:
+            logger.exception(
+                "Async background CPU vision pre-encode failed for hash=%s; "
+                "falling back to inline encoder",
+                mm_hash,
+            )
+        finally:
+            with self._lock:
+                self._inflight.pop(mm_hash, None)
+                if emb_cpu is not None:
+                    self._cache[mm_hash] = emb_cpu
+                    self._cache.move_to_end(mm_hash)
+                    while len(self._cache) > self._max_cache_items:
+                        self._cache.popitem(last=False)
+                # Wake any parked requests whose needed hashes are now complete.
+                completed_ids: list[str] = []
+                for req_id, (req, needed) in self._pending_reqs.items():
+                    needed.discard(mm_hash)
+                    if not needed:
+                        completed_ids.append(req_id)
+                for req_id in completed_ids:
+                    req, _ = self._pending_reqs.pop(req_id)
+                    self._ready_reqs.append(req)
+
+    def pop_ready(self) -> list[Request]:
+        with self._lock:
+            if not self._ready_reqs:
+                return []
+            ready = list(self._ready_reqs)
+            self._ready_reqs.clear()
+            return ready
+
+    def abort_requests(self, request_ids: list[str]) -> list[str]:
+        """Remove aborted parked requests; returns remaining IDs for scheduler."""
+        id_set = set(request_ids)
+        removed: set[str] = set()
+        with self._lock:
+            for rid in list(id_set):
+                if rid in self._pending_reqs:
+                    self._pending_reqs.pop(rid, None)
+                    removed.add(rid)
+            if self._ready_reqs:
+                kept: deque[Request] = deque()
+                for req in self._ready_reqs:
+                    if req.request_id in id_set:
+                        removed.add(req.request_id)
+                    else:
+                        kept.append(req)
+                self._ready_reqs = kept
+        if not removed:
+            return request_ids
+        return [rid for rid in request_ids if rid not in removed]
+
+    def shutdown(self) -> None:
+        self._executor.shutdown(wait=False, cancel_futures=True)
+
+
 class EngineCore:
     """Inner loop of vLLM's Engine."""
 
@@ -225,6 +384,25 @@ class EngineCore:
             self.model_executor.init_ec_output_aggregator()
 
         self.mm_receiver_cache = engine_receiver_cache_from_config(vllm_config)
+
+        # Optional async background CPU vision pre-encoder (zero-stall for text
+        # streams while high-res images run on CPU ViT).
+        self._async_cpu_vision: _AsyncCPUVisionPreEncoder | None = None
+        if (
+            os.environ.get("VLLM_TPU_VISION_ON_CPU", "0") == "1"
+            and os.environ.get("VLLM_TPU_ASYNC_CPU_VISION", "1") != "0"
+        ):
+            driver_wrapper = getattr(self.model_executor, "driver_worker", None)
+            inner_worker = getattr(driver_wrapper, "worker", driver_wrapper)
+            runner = getattr(inner_worker, "model_runner", None)
+            model_obj = getattr(runner, "model", None)
+            if (
+                runner is not None
+                and model_obj is not None
+                and hasattr(model_obj, "embed_multimodal")
+                and getattr(model_obj, "_vision_cpu_offloaded", False)
+            ):
+                self._async_cpu_vision = _AsyncCPUVisionPreEncoder(runner)
 
         kv_connector = self.scheduler.get_kv_connector()
         self._set_kv_connector_handshake_metadata()
@@ -588,17 +766,32 @@ class EngineCore:
                 "Disabling ECTransfer for this request."
             )
 
+        if self._async_cpu_vision is not None and self._async_cpu_vision.maybe_park(
+            request, self.scheduler
+        ):
+            return
+
         self.scheduler.add_request(request)
         if request.abort_immediately:
             # Immediately abort so the connector's request_finished hook runs
             # to free any pre-admission KV-transfer resources.
             self.abort_requests([request.request_id])
 
+    def _drain_async_cpu_vision(self) -> None:
+        if self._async_cpu_vision is None:
+            return
+        for req in self._async_cpu_vision.pop_ready():
+            self.scheduler.add_request(req)
+
     def abort_requests(self, request_ids: list[str]):
         """Abort requests from the scheduler."""
         # TODO: The scheduler doesn't really need to know the
         # specific finish reason, TBD whether we propagate that
         # (i.e. client-aborted vs stop criteria met).
+        if self._async_cpu_vision is not None and request_ids:
+            request_ids = self._async_cpu_vision.abort_requests(request_ids)
+            if not request_ids:
+                return
         self.scheduler.finish_requests(request_ids, RequestStatus.FINISHED_ABORTED)
 
     @contextmanager
@@ -903,6 +1096,8 @@ class EngineCore:
     def shutdown(self):
         logger.debug_once("[shutdown] EngineCore: tearing down local resources")
         self.structured_output_manager.clear_backend()
+        if self._async_cpu_vision is not None:
+            self._async_cpu_vision.shutdown()
         if self.model_executor:
             self.model_executor.shutdown()
         if self.scheduler:
@@ -974,6 +1169,8 @@ class EngineCore:
         # Reset the scheduler's encoder cache manager (logical state)
         self.scheduler.reset_encoder_cache()
         # Reset the GPU model runner's encoder cache (physical storage)
+        if self._async_cpu_vision is not None:
+            self._async_cpu_vision.clear_cache()
         self.model_executor.reset_encoder_cache()
 
     def _set_kv_connector_handshake_metadata(self) -> None:
@@ -1916,11 +2113,15 @@ class EngineCoreProc(EngineCore):
     def _process_input_queue(self):
         """Exits when an engine step needs to be performed."""
         # Inputs deferred during the last step precede anything still queued.
+        self._drain_async_cpu_vision()
         while self._deferred_inputs:
             self._handle_client_request(*self._deferred_inputs.popleft())
 
         waited = False
         while not self.has_work() and self.is_running():
+            self._drain_async_cpu_vision()
+            if self.has_work():
+                break
             # Notify callbacks waiting for engine to become idle.
             self._notify_idle_state_callbacks()
             self._report_idle(True)
@@ -1932,11 +2133,20 @@ class EngineCoreProc(EngineCore):
                     logger.debug("EngineCore waiting for work.")
                     waited = True
             block = self.process_input_queue_block
+            has_bg_vision = (
+                self._async_cpu_vision is not None
+                and self._async_cpu_vision.has_pending()
+            )
             try:
                 with get_watch_dog().disable():
-                    req = self.input_queue.get(block=block)
+                    if block and has_bg_vision:
+                        req = self.input_queue.get(block=True, timeout=0.02)
+                    else:
+                        req = self.input_queue.get(block=block)
                 self._handle_client_request(*req)
             except queue.Empty:
+                if has_bg_vision:
+                    continue
                 break
             if not block:
                 break
@@ -1948,6 +2158,7 @@ class EngineCoreProc(EngineCore):
         while not self.input_queue.empty():
             req = self.input_queue.get_nowait()
             self._handle_client_request(*req)
+        self._drain_async_cpu_vision()
 
         if self._reported_idle and self.has_work():
             self._report_idle(False)
@@ -1975,6 +2186,7 @@ class EngineCoreProc(EngineCore):
     def _process_engine_step(self) -> bool:
         """Called only when there are unfinished local requests."""
         get_watch_dog().feed()
+        self._drain_async_cpu_vision()
 
         # Step the engine core.
         outputs, model_executed = self.step_fn()
