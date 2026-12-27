@@ -215,7 +215,7 @@ new file mode 100644
 index 00000000..08bbd6a3
 --- /dev/null
 +++ b/lmcache/v1/multiprocess/transfer_context/tpu_transfer.py
-@@ -0,0 +1,865 @@
+@@ -0,0 +1,857 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""TPU multi-group engine-driven transfer helper (HBM <-> POSIX SHM).
 +
@@ -884,27 +884,19 @@ index 00000000..08bbd6a3
 +                                    del staged_dev
 +                                    continue
 +
-+                                bpc = group.blocks_per_chunk
-+                                lo = targets[0][0]
-+                                hi = targets[-1][0] + 1
-+                                total_slots = staged_dev.shape[1] // bpc
-+                                if lo == 0 and hi == total_slots:
-+                                    src_dev = staged_dev
-+                                else:
-+                                    src_dev = staged_dev[:, lo * bpc : hi * bpc]
-+
++                                # Always copy the contiguous staged_dev tensor to host RAM
++                                # (avoiding non-contiguous TPU views on partial-chunk stores).
 +                                flat_buf = host_staging_ref[gid]
-+                                if gid not in used_staging_gids and src_dev.numel() <= flat_buf.numel():
-+                                    host_buf = flat_buf[: src_dev.numel()].view(src_dev.shape)
-+                                    host_buf.copy_(src_dev)
++                                if gid not in used_staging_gids and staged_dev.numel() <= flat_buf.numel():
++                                    host_buf = flat_buf[: staged_dev.numel()].view(staged_dev.shape)
++                                    host_buf.copy_(staged_dev)
 +                                    used_staging_gids.add(gid)
 +                                else:
-+                                    host_buf = src_dev.to("cpu")
++                                    host_buf = staged_dev.to("cpu")
 +
 +                                staged_batches[idx] = (gid, pos, take, None, non_null)  # type: ignore[assignment]
-+                                del src_dev, staged_dev
-+                                rel_targets = [(li - lo, mo) for li, mo in targets]
-+                                host_copies.append((host_buf, rel_targets, group))
++                                del staged_dev
++                                host_copies.append((host_buf, targets, group))
 +            except Exception:
 +                logger.exception("TPU async STORE transfer failed")
 +                ok = False
@@ -1012,11 +1004,11 @@ index 00000000..08bbd6a3
 +                if rem == 1 or bc <= 1:
 +                    chunk_bids, src_cpu = full_chunks[pos]
 +                    idx_dev = torch.tensor(chunk_bids, dtype=torch.int64).to(
-+                        device, non_blocking=True
++                        device, non_blocking=False
 +                    )
 +                    for layer_idx, t in enumerate(group.layer_tensors):
 +                        layer_src = src_cpu[layer_idx].contiguous().to(
-+                            device, non_blocking=True
++                            device, non_blocking=False
 +                        )
 +                        group.scatter_fn(t, idx_dev, layer_src)
 +                        del layer_src
@@ -1036,7 +1028,7 @@ index 00000000..08bbd6a3
 +                    if pad_blocks > 0:
 +                        tile_bids.extend([0] * pad_blocks)
 +                    idx_dev = torch.tensor(tile_bids, dtype=torch.int64).to(
-+                        device, non_blocking=True
++                        device, non_blocking=False
 +                    )
 +                    tile_buf_cpu = torch.zeros(
 +                        (bc * bpc, *tail_shape), dtype=group.dtype, device="cpu"
@@ -1046,7 +1038,7 @@ index 00000000..08bbd6a3
 +                            tile_buf_cpu[ti * bpc : (ti + 1) * bpc].copy_(
 +                                src_cpu[layer_idx]
 +                            )
-+                        layer_src = tile_buf_cpu.to(device, non_blocking=True)
++                        layer_src = tile_buf_cpu.to(device, non_blocking=False)
 +                        group.scatter_batch_fn(t, idx_dev, layer_src)
 +                        del layer_src
 +                        if (layer_idx + 1) % 2 == 0:
@@ -1059,11 +1051,11 @@ index 00000000..08bbd6a3
 +            if partial_blocks:
 +                for bid, src_cpu, j in partial_blocks:
 +                    idx_one = torch.tensor([bid], dtype=torch.int64).to(
-+                        device, non_blocking=True
++                        device, non_blocking=False
 +                    )
 +                    for layer_idx, t in enumerate(group.layer_tensors):
 +                        blk_dev = src_cpu[layer_idx, j : j + 1].contiguous().to(
-+                            device, non_blocking=True
++                            device, non_blocking=False
 +                        )
 +                        group.scatter_one_fn(t, idx_one, blk_dev)
 +                        del blk_dev
