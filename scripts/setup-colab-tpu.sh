@@ -101,7 +101,7 @@ export TPU_SKIP_MDS_QUERY="${TPU_SKIP_MDS_QUERY:-1}"
 import jax, torch, torch_tpu, vllm
 from vllm.platforms import current_platform
 print("JAX:", jax.__version__, "devices:", jax.devices())
-print("Torch:", torch.__version__, "TorchTPU:", torch.tpu.is_available(), "count:", torch.tpu.device_count())
+print("Torch:", torch.__version__, "Accelerator:", torch.accelerator.is_available(), "count:", torch.accelerator.device_count())
 print("vLLM platform:", type(current_platform).__name__, "is_tpu:", current_platform.is_tpu())
 PY
 
